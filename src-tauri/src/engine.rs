@@ -1,0 +1,714 @@
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::config::{app_data_dir, AppSettings, DEFAULT_REPO_PATH};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const LOG_LIMIT: usize = 80;
+const MODEL_WALK_DEPTH: usize = 3;
+const PROXY_ENV_KEYS: &[&str] = &[
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "FTP_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "ftp_proxy",
+];
+const MODEL_SEARCH_ROOTS: &[&str] = &[
+    r"D:\hf_cache\exported\v2_4way",
+    r"D:\hf_cache\exported",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiscoveredModel {
+    pub path: String,
+    pub name: String,
+    pub recommended: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiscoverResult {
+    pub models: Vec<DiscoveredModel>,
+    pub repo_path: String,
+    pub recommended_model: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LaunchPlan {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub current_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HealthStatus {
+    pub ok: bool,
+    pub status: u16,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Transcript {
+    pub text: String,
+    pub latency_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EngineStatus {
+    pub running: bool,
+    pub pid: Option<u32>,
+    pub model_path: Option<String>,
+    pub logs: Vec<String>,
+    pub asr_mode: String,
+}
+
+pub struct ManagedEngine {
+    child: Option<Child>,
+    logs: Arc<Mutex<VecDeque<String>>>,
+    model_path: Option<String>,
+}
+
+impl Default for ManagedEngine {
+    fn default() -> Self {
+        Self {
+            child: None,
+            logs: Arc::new(Mutex::new(VecDeque::new())),
+            model_path: None,
+        }
+    }
+}
+
+impl ManagedEngine {
+    pub fn status(&mut self, asr_mode: &str) -> EngineStatus {
+        self.reap_if_exited();
+        let logs = lock(&self.logs).iter().cloned().collect();
+        EngineStatus {
+            running: self.child.is_some(),
+            pid: self.child.as_ref().map(Child::id),
+            model_path: self.model_path.clone(),
+            logs,
+            asr_mode: asr_mode.to_string(),
+        }
+    }
+
+    pub fn start(&mut self, settings: &AppSettings) -> Result<EngineStatus, String> {
+        self.stop(&settings.asr_mode);
+        if settings.asr_mode != "managed" {
+            self.model_path = Some(settings.model_path.clone());
+            return Ok(self.status(&settings.asr_mode));
+        }
+        let repo = PathBuf::from(&settings.repo_path);
+        if !repo.is_dir() {
+            return Err(format!("voice engine repo not found: {}", settings.repo_path));
+        }
+        let plan = resolve_launch_plan(&repo, &settings.model_path, settings.port)?;
+        let mut child = spawn_engine(&plan)?;
+        attach_log_pump(&mut child, Arc::clone(&self.logs));
+        self.model_path = Some(settings.model_path.clone());
+        self.child = Some(child);
+        Ok(self.status(&settings.asr_mode))
+    }
+
+    pub fn take_child(&mut self) -> Option<Child> {
+        self.child.take()
+    }
+
+    pub fn stop(&mut self, asr_mode: &str) -> EngineStatus {
+        if let Some(child) = self.child.take() {
+            shutdown_child(child);
+        }
+        self.status(asr_mode)
+    }
+
+    fn reap_if_exited(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => {
+                    self.child = None;
+                }
+                Ok(None) => {}
+            }
+        }
+    }
+}
+
+impl Drop for ManagedEngine {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.take() {
+            shutdown_child(child);
+        }
+    }
+}
+
+pub fn shutdown_child(mut child: Child) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let pid = child.id();
+        let mut killer = Command::new("taskkill");
+        killer
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        let _ = killer.status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub fn strip_windows_prefix(path: &str) -> String {
+    path.trim()
+        .strip_prefix(r"\\?\")
+        .unwrap_or(path.trim())
+        .to_string()
+}
+
+pub fn discover_models() -> DiscoverResult {
+    let mut roots: Vec<PathBuf> = MODEL_SEARCH_ROOTS.iter().map(PathBuf::from).collect();
+    roots.push(app_data_dir().join("models"));
+    discover_models_in(&roots, DEFAULT_REPO_PATH)
+}
+
+pub fn discover_models_in(roots: &[PathBuf], repo_path: &str) -> DiscoverResult {
+    let mut models = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for root in roots {
+        for dir in walk_model_dirs(root, MODEL_WALK_DEPTH) {
+            let path = strip_windows_prefix(&dir.to_string_lossy());
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            let name = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.clone());
+            let recommended = name.to_ascii_lowercase().contains("exp07_dpo_grpo")
+                || path.to_ascii_lowercase().contains("exp07_dpo_grpo");
+            models.push(DiscoveredModel {
+                path,
+                name,
+                recommended,
+            });
+        }
+    }
+    models.sort_by(|a, b| b.recommended.cmp(&a.recommended).then(a.name.cmp(&b.name)));
+    let recommended_model = models
+        .iter()
+        .find(|m| m.recommended)
+        .or_else(|| models.first())
+        .map(|m| m.path.clone());
+    let repo = PathBuf::from(repo_path);
+    let repo_path = if repo.is_dir() {
+        strip_windows_prefix(&repo.to_string_lossy())
+    } else {
+        repo_path.to_string()
+    };
+    DiscoverResult {
+        models,
+        repo_path,
+        recommended_model,
+    }
+}
+
+fn walk_model_dirs(root: &Path, max_depth: usize) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    walk_model_dirs_rec(root, 0, max_depth, &mut found);
+    found
+}
+
+fn walk_model_dirs_rec(dir: &Path, depth: usize, max_depth: usize, found: &mut Vec<PathBuf>) {
+    if depth > max_depth {
+        return;
+    }
+    if dir.join("model.bin").is_file() {
+        found.push(dir.to_path_buf());
+        return;
+    }
+    if depth == max_depth {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            walk_model_dirs_rec(&path, depth + 1, max_depth, found);
+        }
+    }
+}
+
+pub fn resolve_launch_plan(
+    repo: &Path,
+    model_path: &str,
+    port: u16,
+) -> Result<LaunchPlan, String> {
+    let extra = [
+        "--model-path".to_string(),
+        model_path.to_string(),
+        "--host".to_string(),
+        "127.0.0.1".to_string(),
+        "--port".to_string(),
+        port.to_string(),
+    ];
+    let server_exe = repo
+        .join(".venv")
+        .join("Scripts")
+        .join("whisper-cs-asr-server.exe");
+    if server_exe.is_file() {
+        return Ok(LaunchPlan {
+            program: server_exe,
+            args: extra.to_vec(),
+            current_dir: repo.to_path_buf(),
+        });
+    }
+    let python = repo.join(".venv").join("Scripts").join("python.exe");
+    if python.is_file() {
+        let mut args = vec!["-m".into(), "whisper_cs_asr.server".into()];
+        args.extend(extra);
+        return Ok(LaunchPlan {
+            program: python,
+            args,
+            current_dir: repo.to_path_buf(),
+        });
+    }
+    let mut args = vec!["run".into(), "whisper-cs-asr-server".into()];
+    args.extend(extra);
+    Ok(LaunchPlan {
+        program: PathBuf::from("uv"),
+        args,
+        current_dir: repo.to_path_buf(),
+    })
+}
+
+pub fn spawn_engine(plan: &LaunchPlan) -> Result<Child, String> {
+    let mut cmd = Command::new(&plan.program);
+    cmd.args(&plan.args)
+        .current_dir(&plan.current_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for key in PROXY_ENV_KEYS {
+        cmd.env_remove(key);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.spawn()
+        .map_err(|e| format!("spawn voice engine: {e}"))
+}
+
+fn attach_log_pump(child: &mut Child, logs: Arc<Mutex<VecDeque<String>>>) {
+    if let Some(stdout) = child.stdout.take() {
+        spawn_line_reader(stdout, Arc::clone(&logs));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        spawn_line_reader(stderr, logs);
+    }
+}
+
+fn spawn_line_reader<R: std::io::Read + Send + 'static>(reader: R, logs: Arc<Mutex<VecDeque<String>>>) {
+    std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader};
+        let mut buf = BufReader::new(reader);
+        let mut bytes = Vec::new();
+        loop {
+            bytes.clear();
+            match buf.read_until(b'\n', &mut bytes) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&bytes).trim_end().to_string();
+                    let mut guard = lock(&logs);
+                    guard.push_back(line);
+                    while guard.len() > LOG_LIMIT {
+                        guard.pop_front();
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+}
+
+pub fn merge_prompt(glossary: &str, custom_prompt: &str) -> String {
+    let glossary = glossary.trim();
+    let custom = custom_prompt.trim();
+    match (glossary.is_empty(), custom.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => custom.to_string(),
+        (false, true) => glossary.to_string(),
+        (false, false) => format!("{glossary}\n{custom}"),
+    }
+}
+
+pub fn glossary_terms_from_value(value: &Value) -> Vec<String> {
+    match value {
+        Value::String(s) => split_terms(s),
+        Value::Array(items) => {
+            let mut terms = Vec::new();
+            for item in items {
+                match item {
+                    Value::String(s) => terms.extend(split_terms(s)),
+                    Value::Object(map) => {
+                        for key in ["term", "name", "text", "word", "hotword", "value"] {
+                            if let Some(Value::String(s)) = map.get(key) {
+                                terms.extend(split_terms(s));
+                            }
+                        }
+                    }
+                    other => terms.extend(glossary_terms_from_value(other)),
+                }
+            }
+            dedupe_terms(terms)
+        }
+        Value::Object(map) => {
+            for key in ["terms", "hotwords", "glossary", "domain_glossary", "items", "data"] {
+                if let Some(inner) = map.get(key) {
+                    return glossary_terms_from_value(inner);
+                }
+            }
+            if let Some(Value::String(s)) = map.get("hotwords_string") {
+                return split_terms(s);
+            }
+            Vec::new()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn split_terms(raw: &str) -> Vec<String> {
+    raw.split([',', '，', ';', '；', '\n', '\r'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn dedupe_terms(terms: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for term in terms {
+        let key = term.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(term);
+        }
+    }
+    out
+}
+
+fn trim_slash(url: &str) -> &str {
+    url.trim().trim_end_matches('/')
+}
+
+fn http_client_with_timeout(timeout: Duration) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(timeout)
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+fn transcribe_client() -> Result<reqwest::Client, String> {
+    http_client_with_timeout(Duration::from_secs(120))
+}
+
+pub async fn check_asr_health(url: &str) -> HealthStatus {
+    let client = match http_client_with_timeout(Duration::from_secs(2)) {
+        Ok(c) => c,
+        Err(error) => {
+            return HealthStatus {
+                ok: false,
+                status: 0,
+                error: Some(error),
+            };
+        }
+    };
+    let endpoint = format!("{}/health", trim_slash(url));
+    match client.get(endpoint).send().await {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            HealthStatus {
+                ok: resp.status().is_success(),
+                status,
+                error: None,
+            }
+        }
+        Err(error) => HealthStatus {
+            ok: false,
+            status: 0,
+            error: Some(error.to_string()),
+        },
+    }
+}
+
+pub async fn fetch_kora_glossary(kora_url: &str) -> String {
+    let client = match reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(800))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return String::new(),
+    };
+    let endpoint = format!("{}/v1/glossary", trim_slash(kora_url));
+    let Ok(resp) = client.get(endpoint).send().await else {
+        return String::new();
+    };
+    if !resp.status().is_success() {
+        return String::new();
+    }
+    let Ok(body) = resp.text().await else {
+        return String::new();
+    };
+    glossary_text_from_body(&body)
+}
+
+pub fn glossary_text_from_body(body: &str) -> String {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        return glossary_terms_from_value(&value).join(", ");
+    }
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return String::new();
+    }
+    trimmed.to_string()
+}
+
+pub async fn transcribe_wav(
+    wav_bytes: Vec<u8>,
+    settings: &AppSettings,
+) -> Result<Transcript, String> {
+    let started = std::time::Instant::now();
+    let glossary = if settings.kora_glossary_enabled {
+        fetch_kora_glossary(&settings.kora_server_url).await
+    } else {
+        String::new()
+    };
+    let prompt = merge_prompt(&glossary, &settings.custom_prompt);
+    let client = transcribe_client()?;
+    let file = reqwest::multipart::Part::bytes(wav_bytes)
+        .file_name("audio.wav")
+        .mime_str("audio/wav")
+        .map_err(|e| e.to_string())?;
+    let mut form = reqwest::multipart::Form::new()
+        .part("file", file)
+        .text("prompt", prompt)
+        .text("denoise", settings.denoise.clone());
+    if !settings.speaker_profile.trim().is_empty() {
+        form = form.text("speaker_profile", settings.speaker_profile.clone());
+    }
+    let endpoint = format!(
+        "{}/v1/audio/transcriptions",
+        trim_slash(&settings.asr_url())
+    );
+    let resp = client
+        .post(endpoint)
+        .multipart(form)
+        .send()
+        .await
+        .map_err(|e| format!("transcribe: {e}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("ASR HTTP {status}: {body}"));
+    }
+    let value: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let text = value
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let latency_ms = value
+        .get("latency_ms")
+        .and_then(Value::as_u64)
+        .or_else(|| value.get("duration_ms").and_then(Value::as_u64))
+        .unwrap_or_else(|| u64::try_from(started.elapsed().as_millis()).unwrap_or(0));
+    Ok(Transcript { text, latency_ms })
+}
+
+pub async fn send_feedback(
+    asr_url: &str,
+    original_text: &str,
+    corrected_text: &str,
+) -> Result<(), String> {
+    let client = transcribe_client()?;
+    let endpoint = format!("{}/v1/feedback", trim_slash(asr_url));
+    let resp = client
+        .post(endpoint)
+        .json(&serde_json::json!({
+            "asr_raw": original_text,
+            "user_corrected": corrected_text,
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("feedback: {e}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("feedback HTTP {status}: {body}"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn scratch() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("wf-engine-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn touch_model(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("model.bin"), b"x").unwrap();
+    }
+
+    #[test]
+    fn strip_windows_unc_prefix() {
+        assert_eq!(
+            strip_windows_prefix(r"\\?\D:\hf_cache\exported\exp07_dpo_grpo"),
+            r"D:\hf_cache\exported\exp07_dpo_grpo"
+        );
+        assert_eq!(strip_windows_prefix(r"D:\models"), r"D:\models");
+    }
+
+    #[test]
+    fn discovers_ct2_models_and_marks_exp07_recommended() {
+        let root = scratch();
+        let v2 = root.join("v2_4way");
+        touch_model(&v2.join("exp07_dpo_grpo"));
+        touch_model(&v2.join("soup_dpo50_grpo50"));
+        touch_model(&root.join("other_model"));
+        fs::create_dir_all(root.join("a").join("b").join("c").join("d")).unwrap();
+        fs::write(
+            root.join("a").join("b").join("c").join("d").join("model.bin"),
+            b"too-deep",
+        )
+        .unwrap();
+        touch_model(&root.join("a").join("b").join("c_ok"));
+
+        let result = discover_models_in(std::slice::from_ref(&root), r"D:\missing-repo");
+        let names: Vec<_> = result.models.iter().map(|m| m.name.as_str()).collect();
+        assert!(names.contains(&"exp07_dpo_grpo"));
+        assert!(names.contains(&"soup_dpo50_grpo50"));
+        assert!(names.contains(&"other_model"));
+        assert!(names.contains(&"c_ok"));
+        assert!(!names.contains(&"d"));
+        let rec = result
+            .models
+            .iter()
+            .find(|m| m.name == "exp07_dpo_grpo")
+            .unwrap();
+        assert!(rec.recommended);
+        assert_eq!(
+            result.recommended_model.as_deref(),
+            Some(rec.path.as_str())
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn launch_plan_prefers_venv_server_then_python_then_uv() {
+        let repo = scratch();
+        let venv = repo.join(".venv").join("Scripts");
+        fs::create_dir_all(&venv).unwrap();
+
+        let uv = resolve_launch_plan(&repo, r"D:\model", 18000).unwrap();
+        assert_eq!(uv.program, PathBuf::from("uv"));
+        assert_eq!(uv.args[0], "run");
+        assert_eq!(uv.args[1], "whisper-cs-asr-server");
+        assert!(uv.args.contains(&"--model-path".to_string()));
+        assert!(uv.args.contains(&"127.0.0.1".to_string()));
+
+        fs::write(venv.join("python.exe"), b"fake").unwrap();
+        let py = resolve_launch_plan(&repo, r"D:\model", 18000).unwrap();
+        assert_eq!(py.program, venv.join("python.exe"));
+        assert_eq!(py.args[0], "-m");
+        assert_eq!(py.args[1], "whisper_cs_asr.server");
+
+        fs::write(venv.join("whisper-cs-asr-server.exe"), b"fake").unwrap();
+        let exe = resolve_launch_plan(&repo, r"D:\model", 18000).unwrap();
+        assert_eq!(exe.program, venv.join("whisper-cs-asr-server.exe"));
+        assert_eq!(
+            exe.args,
+            vec![
+                "--model-path",
+                r"D:\model",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "18000"
+            ]
+        );
+        let _ = fs::remove_dir_all(repo);
+    }
+
+    #[test]
+    fn merge_prompt_joins_glossary_and_custom() {
+        assert_eq!(merge_prompt("  ", "  "), "");
+        assert_eq!(merge_prompt("MAPPO, MEC", ""), "MAPPO, MEC");
+        assert_eq!(merge_prompt("", "be concise"), "be concise");
+        assert_eq!(
+            merge_prompt("MAPPO, MEC", "be concise"),
+            "MAPPO, MEC\nbe concise"
+        );
+    }
+
+    #[test]
+    fn glossary_parser_reads_kora_payloads() {
+        let json = serde_json::json!({
+            "domain_glossary": ["MAPPO", "MEC", "Multi-UAV"]
+        });
+        assert_eq!(
+            glossary_terms_from_value(&json),
+            vec!["MAPPO", "MEC", "Multi-UAV"]
+        );
+
+        let items = serde_json::json!({
+            "terms": [
+                {"term": "凸优化"},
+                {"name": "GRPO"}
+            ]
+        });
+        assert_eq!(glossary_terms_from_value(&items), vec!["凸优化", "GRPO"]);
+
+        let csv = Value::String("a, b; c".into());
+        assert_eq!(glossary_terms_from_value(&csv), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn glossary_body_without_terms_is_empty() {
+        assert_eq!(
+            glossary_text_from_body(r#"{"ok":true,"count":0}"#),
+            ""
+        );
+        assert_eq!(glossary_text_from_body("MAPPO, MEC"), "MAPPO, MEC");
+        assert_eq!(glossary_text_from_body(""), "");
+    }
+}
