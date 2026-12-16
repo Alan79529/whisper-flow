@@ -1,0 +1,143 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import {
+  DEFAULT_SETTINGS,
+  DOWN_HEALTH,
+  EMPTY_DISCOVER,
+  IDLE_ENGINE,
+  IDLE_SNAPSHOT,
+  type AppSettings,
+  type DiscoverResult,
+  type EngineStatus,
+  type HealthStatus,
+  type HistoryItem,
+  type LevelPayload,
+  type StateSnapshot,
+} from "../types";
+
+export const EVENT_STATE = "whisperflow://state";
+export const EVENT_LEVEL = "whisperflow://level";
+export const EVENT_HISTORY = "whisperflow://history-updated";
+
+async function invokeSafe<T>(
+  cmd: string,
+  args: Record<string, unknown> | undefined,
+  fallback: T,
+): Promise<T> {
+  try {
+    return args === undefined
+      ? await invoke<T>(cmd)
+      : await invoke<T>(cmd, args);
+  } catch {
+    return fallback;
+  }
+}
+
+export async function getSettings(): Promise<AppSettings> {
+  return invokeSafe("get_settings", undefined, DEFAULT_SETTINGS);
+}
+
+export async function updateSettings(
+  settings: AppSettings,
+): Promise<AppSettings> {
+  return invoke<AppSettings>("update_settings", { settings });
+}
+
+export async function getHistory(): Promise<HistoryItem[]> {
+  return invokeSafe("get_history", undefined, []);
+}
+
+export async function clearHistory(): Promise<void> {
+  await invokeSafe("clear_history", undefined, undefined);
+}
+
+export async function deleteHistoryItem(id: string): Promise<void> {
+  await invokeSafe("delete_history_item", { id }, undefined);
+}
+
+export async function sendHistoryFeedback(
+  id: string,
+  correctedText?: string,
+): Promise<void> {
+  await invoke("send_history_feedback", {
+    id,
+    corrected_text: correctedText ?? null,
+  });
+}
+
+export async function getDictationState(): Promise<StateSnapshot> {
+  return invokeSafe("get_dictation_state", undefined, IDLE_SNAPSHOT);
+}
+
+export async function toggleDictation(): Promise<StateSnapshot> {
+  return invokeSafe("toggle_dictation", undefined, IDLE_SNAPSHOT);
+}
+
+export async function cancelDictation(): Promise<StateSnapshot> {
+  return invokeSafe("cancel_dictation", undefined, IDLE_SNAPSHOT);
+}
+
+export async function discoverVoiceEngine(): Promise<DiscoverResult> {
+  return invokeSafe("discover_voice_engine", undefined, EMPTY_DISCOVER);
+}
+
+export async function getVoiceEngineStatus(): Promise<EngineStatus> {
+  return invokeSafe("get_voice_engine_status", undefined, IDLE_ENGINE);
+}
+
+export async function startVoiceEngine(): Promise<EngineStatus> {
+  return invoke("start_voice_engine");
+}
+
+export async function stopVoiceEngine(): Promise<EngineStatus> {
+  return invokeSafe("stop_voice_engine", undefined, IDLE_ENGINE);
+}
+
+export async function checkAsrHealth(): Promise<HealthStatus> {
+  return invokeSafe("check_asr_health", undefined, DOWN_HEALTH);
+}
+
+export async function checkKoraGlossary(): Promise<string> {
+  return invokeSafe("check_kora_glossary", undefined, "");
+}
+
+export async function pickFolder(): Promise<string | null> {
+  return invokeSafe("pick_folder", undefined, null);
+}
+
+export async function copyToClipboard(text: string): Promise<void> {
+  try {
+    await invoke("copy_to_clipboard", { text });
+  } catch {
+    if (typeof navigator !== "undefined" && navigator.clipboard) {
+      await navigator.clipboard.writeText(text);
+    }
+  }
+}
+
+async function subscribe<T>(
+  event: string,
+  handler: (payload: T) => void,
+): Promise<UnlistenFn> {
+  try {
+    return await listen<T>(event, (e) => handler(e.payload));
+  } catch {
+    return () => undefined;
+  }
+}
+
+export function onState(
+  handler: (snapshot: StateSnapshot) => void,
+): Promise<UnlistenFn> {
+  return subscribe(EVENT_STATE, handler);
+}
+
+export function onLevel(
+  handler: (payload: LevelPayload) => void,
+): Promise<UnlistenFn> {
+  return subscribe(EVENT_LEVEL, handler);
+}
+
+export function onHistoryUpdated(handler: () => void): Promise<UnlistenFn> {
+  return subscribe(EVENT_HISTORY, () => handler());
+}

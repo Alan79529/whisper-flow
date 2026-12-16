@@ -1,0 +1,71 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Figtree", "Noto Sans SC", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+  --color-paper: #f3f0ea;
+  --color-ink: #1c1917;
+  --color-mist: #e7e2d8;
+  --color-graphite: #0b0d12;
+}
+
+html,
+body,
+#root {
+  min-height: 100%;
+}
+
+body {
+  margin: 0;
+  font-family: var(--font-sans);
+  background: var(--color-paper);
+  color: var(--color-ink);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+.dark body {
+  background:
+    radial-gradient(1200px 600px at 12% -10%, rgba(99, 102, 241, 0.12), transparent 55%),
+    var(--color-graphite);
+  color: #e8e6e1;
+}
+
+html.pill-mode,
+html.pill-mode body,
+html.pill-mode #root {
+  background: transparent !important;
+  overflow: hidden !important;
+  width: 280px;
+  height: 64px;
+  min-height: 0;
+  margin: 0;
+}
+
+@keyframes wf-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.38;
+    transform: scale(0.82);
+  }
+}
+
+@keyframes wf-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.wf-pulse {
+  animation: wf-pulse 1.15s ease-in-out infinite;
+}
+
+.wf-spin {
+  animation: wf-spin 0.85s linear infinite;
+}

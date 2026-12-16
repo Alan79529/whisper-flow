@@ -506,7 +506,7 @@ fn delete_history_item(app: AppHandle, state: State<AppState>, id: String) -> Re
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 async fn send_history_feedback(
     app: AppHandle,
     id: String,
