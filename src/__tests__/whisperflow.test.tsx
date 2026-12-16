@@ -4,7 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import App from "../App";
-import { EVENT_LEVEL, EVENT_STATE } from "../api/tauri";
+import { EVENT_ENGINE, EVENT_LEVEL, EVENT_STATE } from "../api/tauri";
+import { formatEngineError } from "../lib/format";
 import { DEFAULT_SETTINGS, type AppSettings, type HistoryItem } from "../types";
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -32,10 +33,11 @@ const historyItem: HistoryItem = {
   feedback_sent: false,
 };
 
-function createState() {
+function createState(options?: { engineRunning?: boolean; healthOk?: boolean }) {
   const settings: AppSettings = { ...DEFAULT_SETTINGS };
   const history: HistoryItem[] = [{ ...historyItem }];
-  let engineRunning = false;
+  let engineRunning = options?.engineRunning ?? false;
+  let healthOk = options?.healthOk ?? false;
   const listeners: Record<string, EventHandler> = {};
 
   invokeMock.mockImplementation(async (cmd: string, args?: object) => {
@@ -115,6 +117,7 @@ function createState() {
         };
       case "start_voice_engine":
         engineRunning = true;
+        healthOk = true;
         return {
           running: true,
           pid: 4242,
@@ -123,7 +126,7 @@ function createState() {
           asr_mode: settings.asr_mode,
         };
       case "check_asr_health":
-        return { ok: engineRunning, status: engineRunning ? 200 : 0, error: null };
+        return { ok: healthOk, status: healthOk ? 200 : 0, error: null };
       case "check_kora_glossary":
         return "Multi-UAV, MEC, MAPPO";
       case "pick_folder":
@@ -142,7 +145,14 @@ function createState() {
     };
   });
 
-  return { settings, history, listeners };
+  return {
+    settings,
+    history,
+    listeners,
+    setHealthOk: (value: boolean) => {
+      healthOk = value;
+    },
+  };
 }
 
 describe("WhisperFlow Slice B", () => {
@@ -318,5 +328,77 @@ describe("WhisperFlow Slice B", () => {
     expect(await screen.findByRole("tab", { name: "听写历史" })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "快捷键与注入" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "开始/停止听写" })).toBeInTheDocument();
+  });
+
+  it("shows a one-click engine start control and auto-start toggle", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    const dashboard = await screen.findByTestId("whisperflow-dashboard");
+    expect(within(dashboard).getByText("v0.1.1")).toBeInTheDocument();
+    expect(within(dashboard).getByText("语音引擎未就绪")).toBeInTheDocument();
+    expect(
+      within(dashboard).getByRole("button", { name: "⚡ 一键启动引擎" }),
+    ).toBeInTheDocument();
+
+    await user.click(within(dashboard).getByRole("button", { name: "⚡ 一键启动引擎" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("start_voice_engine");
+    });
+    expect(await screen.findByText("语音引擎已就绪")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("tab", { name: "语音引擎" }));
+    const autoStart = screen.getByRole("switch", {
+      name: "启动软件时自动唤醒本机语音引擎",
+    });
+    expect(autoStart).toHaveAttribute("aria-checked", "true");
+    await user.click(autoStart);
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "update_settings",
+        expect.objectContaining({
+          settings: expect.objectContaining({ auto_start_engine: false }),
+        }),
+      );
+    });
+  });
+
+  it("shows a pulsing starting badge while the managed engine warms up", async () => {
+    const harness = createState({ engineRunning: true, healthOk: false });
+    render(<App />);
+    expect(await screen.findByText("正在唤醒语音引擎…")).toBeInTheDocument();
+    await waitFor(() => {
+      expect(listenMock).toHaveBeenCalledWith(EVENT_ENGINE, expect.any(Function));
+    });
+
+    harness.setHealthOk(true);
+    harness.listeners[EVENT_ENGINE]?.({ payload: { running: true } });
+    expect(await screen.findByText("语音引擎已就绪")).toBeInTheDocument();
+  });
+
+  it("formats raw transcribe connection errors for the user", async () => {
+    const raw =
+      "transcribe: error sending request for url (http://127.0.0.1:18000/v1/audio/transcriptions)";
+    expect(formatEngineError(raw, "zh-CN")).toContain("无法连接本地语音引擎");
+    expect(formatEngineError(raw, "en")).toBe("Local voice engine unreachable");
+    expect(formatEngineError("operation timed out", "en")).toBe("Transcription timed out");
+    expect(formatEngineError("ASR HTTP 429: busy", "en")).toBe("Voice engine busy (429)");
+
+    const { listeners } = createState();
+    render(<App />);
+    await screen.findByText("原始转写 Multi-UAV");
+    await waitFor(() => {
+      expect(listeners[EVENT_STATE]).toBeTypeOf("function");
+    });
+    listeners[EVENT_STATE]?.({
+      payload: {
+        state: "error",
+        text: "",
+        error: raw,
+        elapsed_ms: 0,
+        pasted: false,
+      },
+    });
+    expect(screen.queryByText(/error sending request for url/)).not.toBeInTheDocument();
+    expect(await screen.findByText(/无法连接本地语音引擎/)).toBeInTheDocument();
   });
 });

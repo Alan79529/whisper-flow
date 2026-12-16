@@ -196,10 +196,7 @@ pub fn discover_models_in(roots: &[PathBuf], repo_path: &str) -> DiscoverResult 
             if !seen.insert(path.clone()) {
                 continue;
             }
-            let name = dir
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.clone());
+            let name = model_dir_display_name(&dir, &path);
             let recommended = name.to_ascii_lowercase().contains("exp07_dpo_grpo")
                 || path.to_ascii_lowercase().contains("exp07_dpo_grpo");
             models.push(DiscoveredModel {
@@ -225,6 +222,104 @@ pub fn discover_models_in(roots: &[PathBuf], repo_path: &str) -> DiscoverResult 
         models,
         repo_path,
         recommended_model,
+    }
+}
+
+fn model_dir_display_name(dir: &Path, fallback: &str) -> String {
+    let basename = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| fallback.to_string());
+    if is_ct2_export_dirname(&basename) {
+        dir.parent()
+            .and_then(|parent| parent.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or(basename)
+    } else {
+        basename
+    }
+}
+
+fn is_ct2_export_dirname(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "ct2_int8_fp16" || lower.starts_with("ct2_")
+}
+
+pub fn is_english_locale(locale: &str) -> bool {
+    locale.to_ascii_lowercase().starts_with("en")
+}
+
+pub fn should_start_managed_engine(settings: &AppSettings, health_ok: bool) -> bool {
+    !health_ok
+        && settings.asr_mode == "managed"
+        && settings.auto_start_engine
+        && !settings.model_path.trim().is_empty()
+        && Path::new(&settings.repo_path).is_dir()
+}
+
+fn asr_host_label(asr_url: &str) -> String {
+    let trimmed = asr_url.trim().trim_end_matches('/');
+    let host = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed);
+    if host.is_empty() {
+        "127.0.0.1:18000".into()
+    } else {
+        host.to_string()
+    }
+}
+
+pub fn format_transcribe_connect_error(locale: &str, asr_url: &str) -> String {
+    if is_english_locale(locale) {
+        "Local voice engine unreachable".into()
+    } else {
+        format!(
+            "无法连接本地语音引擎 ({})，请点击「启动引擎」或在语音引擎页检查模型路径",
+            asr_host_label(asr_url)
+        )
+    }
+}
+
+pub fn format_transcribe_timeout_error(locale: &str) -> String {
+    if is_english_locale(locale) {
+        "Transcription timed out".into()
+    } else {
+        "语音转写超时，请稍后重试".into()
+    }
+}
+
+pub fn format_transcribe_busy_error(locale: &str) -> String {
+    if is_english_locale(locale) {
+        "Voice engine busy (429)".into()
+    } else {
+        "语音引擎繁忙，请稍候再试".into()
+    }
+}
+
+pub fn format_transcribe_http_error(status: u16, body: &str, locale: &str) -> String {
+    if status == 429 {
+        format_transcribe_busy_error(locale)
+    } else {
+        format!("ASR HTTP {status}: {body}")
+    }
+}
+
+pub fn format_transcribe_reqwest_error(error: &reqwest::Error, settings: &AppSettings) -> String {
+    let message = error.to_string().to_ascii_lowercase();
+    if error.is_timeout() || message.contains("timed out") || message.contains("timeout") {
+        format_transcribe_timeout_error(&settings.locale)
+    } else {
+        format_transcribe_connect_error(&settings.locale, &settings.asr_url())
+    }
+}
+
+pub fn waking_engine_message(locale: &str) -> &'static str {
+    if is_english_locale(locale) {
+        "Waking local voice engine…"
+    } else {
+        "正在唤醒本机 RTX 4060 语音引擎…"
     }
 }
 
@@ -524,16 +619,14 @@ pub async fn transcribe_wav(
         "{}/v1/audio/transcriptions",
         trim_slash(&settings.asr_url())
     );
-    let resp = client
-        .post(endpoint)
-        .multipart(form)
-        .send()
-        .await
-        .map_err(|e| format!("transcribe: {e}"))?;
+    let resp = match client.post(endpoint).multipart(form).send().await {
+        Ok(resp) => resp,
+        Err(error) => return Err(format_transcribe_reqwest_error(&error, settings)),
+    };
     if !resp.status().is_success() {
-        let status = resp.status();
+        let status = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
-        return Err(format!("ASR HTTP {status}: {body}"));
+        return Err(format_transcribe_http_error(status, &body, &settings.locale));
     }
     let value: Value = resp.json().await.map_err(|e| e.to_string())?;
     let text = value
@@ -710,5 +803,92 @@ mod tests {
         );
         assert_eq!(glossary_text_from_body("MAPPO, MEC"), "MAPPO, MEC");
         assert_eq!(glossary_text_from_body(""), "");
+    }
+
+    #[test]
+    fn ct2_export_dir_uses_parent_folder_as_display_name() {
+        let dir = PathBuf::from(r"D:\hf_cache\exported\v2_4way\exp07_dpo_grpo\ct2_int8_fp16");
+        assert_eq!(
+            model_dir_display_name(&dir, r"D:\hf_cache\exported\v2_4way\exp07_dpo_grpo\ct2_int8_fp16"),
+            "exp07_dpo_grpo"
+        );
+        let soup = PathBuf::from(r"D:\hf_cache\exported\v2_4way\soup_dpo50_grpo50\ct2_int8_fp16");
+        assert_eq!(
+            model_dir_display_name(&soup, soup.to_string_lossy().as_ref()),
+            "soup_dpo50_grpo50"
+        );
+        let prefix = PathBuf::from(r"D:\models\exp07_dpo_grpo\CT2_FLOAT16");
+        assert_eq!(
+            model_dir_display_name(&prefix, prefix.to_string_lossy().as_ref()),
+            "exp07_dpo_grpo"
+        );
+        let plain = PathBuf::from(r"D:\models\exp07_dpo_grpo");
+        assert_eq!(
+            model_dir_display_name(&plain, plain.to_string_lossy().as_ref()),
+            "exp07_dpo_grpo"
+        );
+
+        let root = scratch();
+        let nested = root.join("exp07_dpo_grpo").join("ct2_int8_fp16");
+        touch_model(&nested);
+        let result = discover_models_in(std::slice::from_ref(&root), r"D:\missing-repo");
+        let found = result
+            .models
+            .iter()
+            .find(|model| model.path.replace('\\', "/").ends_with("exp07_dpo_grpo/ct2_int8_fp16")
+                || model.path.ends_with("ct2_int8_fp16"))
+            .expect("nested ct2 model");
+        assert_eq!(found.name, "exp07_dpo_grpo");
+        assert!(found.recommended);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn friendly_transcribe_errors_are_localized() {
+        let zh = format_transcribe_connect_error("zh-CN", "http://127.0.0.1:18000");
+        assert!(zh.contains("无法连接本地语音引擎 (127.0.0.1:18000)"));
+        assert!(!zh.contains("error sending request"));
+        assert_eq!(
+            format_transcribe_connect_error("en", "http://127.0.0.1:18000"),
+            "Local voice engine unreachable"
+        );
+        assert_eq!(
+            format_transcribe_timeout_error("zh-CN"),
+            "语音转写超时，请稍后重试"
+        );
+        assert_eq!(format_transcribe_timeout_error("en"), "Transcription timed out");
+        assert_eq!(
+            format_transcribe_busy_error("zh-CN"),
+            "语音引擎繁忙，请稍候再试"
+        );
+        assert_eq!(format_transcribe_busy_error("en"), "Voice engine busy (429)");
+        assert_eq!(
+            format_transcribe_http_error(429, "slow down", "en"),
+            "Voice engine busy (429)"
+        );
+        assert_eq!(waking_engine_message("zh-CN"), "正在唤醒本机 RTX 4060 语音引擎…");
+        assert_eq!(waking_engine_message("en"), "Waking local voice engine…");
+    }
+
+    #[test]
+    fn should_start_managed_engine_requires_model_repo_and_flag() {
+        let root = scratch();
+        let mut settings = AppSettings {
+            asr_mode: "managed".into(),
+            auto_start_engine: true,
+            model_path: String::new(),
+            repo_path: root.to_string_lossy().into_owned(),
+            ..AppSettings::default()
+        };
+        assert!(!should_start_managed_engine(&settings, true));
+        assert!(!should_start_managed_engine(&settings, false));
+        settings.model_path = r"D:\models\exp07".into();
+        assert!(should_start_managed_engine(&settings, false));
+        settings.auto_start_engine = false;
+        assert!(!should_start_managed_engine(&settings, false));
+        settings.auto_start_engine = true;
+        settings.asr_mode = "external".into();
+        assert!(!should_start_managed_engine(&settings, false));
+        let _ = fs::remove_dir_all(root);
     }
 }

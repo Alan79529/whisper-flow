@@ -2,7 +2,7 @@ import { AlertCircle, Check, AudioLines } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { cancelDictation, getDictationState, getSettings, onLevel, onState } from "../api/tauri";
 import { normalizeLocale, t, type Locale } from "../i18n";
-import { formatElapsed, padBars, truncate } from "../lib/format";
+import { formatElapsed, formatEngineError, padBars, truncate } from "../lib/format";
 import { IDLE_SNAPSHOT, WAVEFORM_BAR_COUNT, type StateSnapshot } from "../types";
 
 export function FloatingPill() {
@@ -29,7 +29,8 @@ export function FloatingPill() {
 
   const label = useMemo(() => {
     if (snap.state === "transcribing") {
-      return t(locale, "transcribing");
+      const waking = snap.text.trim();
+      return waking ? truncate(waking, 28) : t(locale, "transcribing");
     }
     if (snap.state === "done") {
       if (snap.pasted) {
@@ -38,7 +39,7 @@ export function FloatingPill() {
       return truncate(snap.text || t(locale, "done"), 28);
     }
     if (snap.state === "error") {
-      return truncate(snap.error || t(locale, "error"), 28);
+      return truncate(formatEngineError(snap.error || t(locale, "error"), locale), 28);
     }
     return null;
   }, [locale, snap]);

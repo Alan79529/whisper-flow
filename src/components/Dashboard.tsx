@@ -18,6 +18,7 @@ import {
   getHistory,
   getSettings,
   getVoiceEngineStatus,
+  onEngine,
   onHistoryUpdated,
   onState,
   pickFolder,
@@ -30,6 +31,7 @@ import {
 import { normalizeLocale, t, type Locale } from "../i18n";
 import {
   formatDuration,
+  formatEngineError,
   formatLatency,
   formatTimestamp,
   invokeErrorMessage,
@@ -156,22 +158,32 @@ export function Dashboard() {
         void refreshHistory();
       }),
     );
+    pending.push(
+      onEngine(() => {
+        void refreshEngine();
+        void checkAsrHealth().then(setHealth);
+      }),
+    );
     return () => {
       pending.forEach((promise) => {
         void promise.then((unlisten) => unlisten());
       });
     };
-  }, [refreshHistory]);
+  }, [refreshEngine, refreshHistory]);
 
   useEffect(() => {
     if (!engine.running) {
       return;
     }
+    const warming = !health.ok;
     const id = window.setInterval(() => {
       void refreshEngine();
-    }, 2000);
+      if (warming) {
+        void checkAsrHealth().then(setHealth);
+      }
+    }, warming ? 1500 : 2000);
     return () => window.clearInterval(id);
-  }, [engine.running, refreshEngine]);
+  }, [engine.running, health.ok, refreshEngine]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -193,7 +205,7 @@ export function Dashboard() {
             ? tx("pasted")
             : tx("done")
           : snap.state === "error"
-            ? snap.error || tx("error")
+            ? formatEngineError(snap.error || tx("error"), locale)
             : tx("idle");
 
   return (
@@ -207,7 +219,7 @@ export function Dashboard() {
             <p className="text-[11px] font-semibold uppercase tracking-[0.22em] text-indigo-500">
               {tx("appName")}
             </p>
-            <h1 className="text-2xl font-semibold tracking-tight">v0.1.0</h1>
+            <h1 className="text-2xl font-semibold tracking-tight">v0.1.1</h1>
           </div>
           <div className="flex items-center gap-2">
             <div className="flex overflow-hidden rounded-full border border-stone-200 bg-white/80 p-0.5 text-xs font-semibold dark:border-white/10 dark:bg-white/5">
@@ -251,11 +263,32 @@ export function Dashboard() {
               className={`rounded-full px-3 py-1 text-xs font-semibold ${
                 health.ok
                   ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-200"
-                  : "bg-amber-50 text-amber-800 dark:bg-amber-400/15 dark:text-amber-200"
+                  : engine.running
+                    ? "animate-pulse bg-indigo-50 text-indigo-700 dark:bg-indigo-400/15 dark:text-indigo-200"
+                    : "bg-amber-50 text-amber-800 dark:bg-amber-400/15 dark:text-amber-200"
               }`}
             >
-              {health.ok ? tx("engineHealthy") : tx("engineWarm")}
+              {health.ok
+                ? tx("engineHealthy")
+                : engine.running
+                  ? tx("engineStarting")
+                  : tx("engineWarm")}
             </span>
+            {!health.ok && !engine.running && settings.asr_mode === "managed" ? (
+              <button
+                type="button"
+                className="rounded-full bg-indigo-600 px-3 py-1 text-xs font-semibold text-white shadow-sm hover:bg-indigo-500"
+                onClick={() => {
+                  void (async () => {
+                    const status = await startVoiceEngine();
+                    setEngine(status);
+                    setHealth(await checkAsrHealth());
+                  })();
+                }}
+              >
+                {tx("startEngineNow")}
+              </button>
+            ) : null}
             <span className="rounded-full bg-sky-50 px-3 py-1 text-xs font-semibold text-sky-800 dark:bg-sky-400/15 dark:text-sky-200">
               {settings.kora_glossary_enabled ? tx("koraOn") : tx("koraOff")} · {settings.kora_server_url}
             </span>
@@ -607,6 +640,11 @@ export function Dashboard() {
 
             {settings.asr_mode !== "external" ? (
               <>
+                <Switch
+                  checked={settings.auto_start_engine}
+                  label={tx("autoStartEngine")}
+                  onChange={(auto_start_engine) => void persist({ auto_start_engine })}
+                />
                 <ul aria-label={tx("discoveredModels")} className="grid gap-2">
                   {discover.models.map((model) => (
                     <li key={model.path}>

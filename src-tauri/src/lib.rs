@@ -20,6 +20,8 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 use crate::config::{AppSettings, HistoryItem, Paths};
 
+const ENGINE_EVENT: &str = "whisperflow://engine";
+
 pub struct AppState {
     paths: Paths,
     settings: Mutex<AppSettings>,
@@ -110,6 +112,84 @@ fn live_snapshot(state: &AppState) -> StateSnapshot {
 
 fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn emit_engine_status(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let mode = lock(&state.settings).asr_mode.clone();
+    let status = lock(&state.engine).status(&mode);
+    let _ = app.emit(ENGINE_EVENT, status);
+}
+
+async fn ensure_managed_engine_ready(
+    app: &AppHandle,
+    settings: &AppSettings,
+    poll_every: Duration,
+    timeout: Duration,
+    session: Option<u64>,
+) -> bool {
+    let url = settings.asr_url();
+    if engine::check_asr_health(&url).await.ok {
+        emit_engine_status(app);
+        return true;
+    }
+    if settings.asr_mode != "managed" {
+        return false;
+    }
+    if session.is_some_and(|id| !session_is_current(app, id)) {
+        return false;
+    }
+    let running = {
+        let state = app.state::<AppState>();
+        let running = lock(&state.engine).status(&settings.asr_mode).running;
+        running
+    };
+    if !running {
+        let started = {
+            let state = app.state::<AppState>();
+            let started = lock(&state.engine).start(settings);
+            started
+        };
+        if let Err(error) = started {
+            eprintln!("whisper-flow engine start failed: {error}");
+            return false;
+        }
+        emit_engine_status(app);
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        if session.is_some_and(|id| !session_is_current(app, id)) {
+            return false;
+        }
+        if engine::check_asr_health(&url).await.ok {
+            emit_engine_status(app);
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(poll_every).await;
+    }
+}
+
+async fn auto_start_managed_engine(app: AppHandle) {
+    let settings = lock(&app.state::<AppState>().settings).clone();
+    let health = engine::check_asr_health(&settings.asr_url()).await;
+    if health.ok {
+        emit_engine_status(&app);
+        return;
+    }
+    if !engine::should_start_managed_engine(&settings, false) {
+        return;
+    }
+    let _ = ensure_managed_engine_ready(
+        &app,
+        &settings,
+        Duration::from_millis(500),
+        Duration::from_secs(20),
+        None,
+    )
+    .await;
 }
 
 fn emit_state(
@@ -323,6 +403,33 @@ async fn complete_transcription(app: AppHandle, wav: Vec<u8>, duration_ms: u64, 
         return;
     }
     let settings = lock(&app.state::<AppState>().settings).clone();
+    if settings.asr_mode == "managed" {
+        let healthy = engine::check_asr_health(&settings.asr_url()).await.ok;
+        if !healthy {
+            if !session_is_current(&app, session) {
+                return;
+            }
+            emit_state(
+                &app,
+                "transcribing",
+                engine::waking_engine_message(&settings.locale),
+                None,
+                duration_ms,
+                false,
+            );
+            let _ = ensure_managed_engine_ready(
+                &app,
+                &settings,
+                Duration::from_millis(400),
+                Duration::from_secs(18),
+                Some(session),
+            )
+            .await;
+            if !session_is_current(&app, session) {
+                return;
+            }
+        }
+    }
     match engine::transcribe_wav(wav, &settings).await {
         Ok(result) => {
             if !session_is_current(&app, session) {
@@ -388,7 +495,9 @@ fn toggle_engine(app: &AppHandle) {
         }
     } else if let Err(error) = lock(&state.engine).start(&settings) {
         eprintln!("whisper-flow engine start failed: {error}");
+        return;
     }
+    emit_engine_status(app);
 }
 
 fn register_hotkey(app: &AppHandle, hotkey: &str) -> Result<(), String> {
@@ -576,23 +685,27 @@ fn get_voice_engine_status(state: State<AppState>) -> engine::EngineStatus {
 }
 
 #[tauri::command]
-fn start_voice_engine(state: State<AppState>) -> Result<engine::EngineStatus, String> {
+fn start_voice_engine(app: AppHandle, state: State<AppState>) -> Result<engine::EngineStatus, String> {
     let settings = lock(&state.settings).clone();
     let previous = lock(&state.engine).take_child();
     if let Some(child) = previous {
         engine::shutdown_child(child);
     }
-    lock(&state.engine).start(&settings)
+    let status = lock(&state.engine).start(&settings)?;
+    let _ = app.emit(ENGINE_EVENT, status.clone());
+    Ok(status)
 }
 
 #[tauri::command]
-fn stop_voice_engine(state: State<AppState>) -> engine::EngineStatus {
+fn stop_voice_engine(app: AppHandle, state: State<AppState>) -> engine::EngineStatus {
     let mode = lock(&state.settings).asr_mode.clone();
     let child = lock(&state.engine).take_child();
     if let Some(child) = child {
         engine::shutdown_child(child);
     }
-    lock(&state.engine).status(&mode)
+    let status = lock(&state.engine).status(&mode);
+    let _ = app.emit(ENGINE_EVENT, status.clone());
+    status
 }
 
 #[tauri::command]
@@ -637,6 +750,10 @@ pub fn run() {
             if let Err(error) = register_hotkey(app.handle(), &hotkey) {
                 eprintln!("whisper-flow hotkey register failed: {error}");
             }
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                auto_start_managed_engine(handle).await;
+            });
             Ok(())
         })
         .on_window_event(intercept_main_close)

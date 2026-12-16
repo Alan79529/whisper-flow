@@ -56,3 +56,25 @@ export function invokeErrorMessage(error: unknown, fallback: string): string {
   }
   return fallback;
 }
+
+export function formatEngineError(message: string, locale: string): string {
+  const lower = message.toLowerCase();
+  const english = locale.toLowerCase().startsWith("en");
+  if (
+    lower.includes("error sending request") ||
+    lower.includes("connection refused") ||
+    lower.includes("error trying to connect") ||
+    lower.includes("tcp connect")
+  ) {
+    return english
+      ? "Local voice engine unreachable"
+      : "无法连接本地语音引擎 (127.0.0.1:18000)，请点击「启动引擎」或在语音引擎页检查模型路径";
+  }
+  if (lower.includes("timed out") || /\btimeout\b/.test(lower)) {
+    return english ? "Transcription timed out" : "语音转写超时，请稍后重试";
+  }
+  if (lower.includes("429") || lower.includes("too many requests")) {
+    return english ? "Voice engine busy (429)" : "语音引擎繁忙，请稍候再试";
+  }
+  return message;
+}

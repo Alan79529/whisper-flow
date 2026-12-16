@@ -16,6 +16,7 @@ export interface AppSettings {
   kora_glossary_enabled: boolean;
   kora_server_url: string;
   custom_prompt: string;
+  auto_start_engine: boolean;
 }
 
 /** Mirrors `src-tauri/src/config.rs` `HistoryItem`. */
@@ -96,6 +97,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   kora_glossary_enabled: true,
   kora_server_url: "http://127.0.0.1:7788",
   custom_prompt: "",
+  auto_start_engine: true,
 };
 
 export const IDLE_SNAPSHOT: StateSnapshot = {

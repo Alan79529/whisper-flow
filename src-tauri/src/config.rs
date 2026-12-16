@@ -50,6 +50,10 @@ pub fn default_paths() -> Paths {
     Paths::from_root(app_data_dir())
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppSettings {
@@ -69,6 +73,8 @@ pub struct AppSettings {
     pub kora_glossary_enabled: bool,
     pub kora_server_url: String,
     pub custom_prompt: String,
+    #[serde(default = "default_true")]
+    pub auto_start_engine: bool,
 }
 
 impl Default for AppSettings {
@@ -90,6 +96,7 @@ impl Default for AppSettings {
             kora_glossary_enabled: true,
             kora_server_url: "http://127.0.0.1:7788".into(),
             custom_prompt: String::new(),
+            auto_start_engine: default_true(),
         }
     }
 }
@@ -231,6 +238,34 @@ mod tests {
         assert!(s.kora_glossary_enabled);
         assert_eq!(s.kora_server_url, "http://127.0.0.1:7788");
         assert_eq!(s.custom_prompt, "");
+        assert!(s.auto_start_engine);
+    }
+
+    #[test]
+    fn missing_auto_start_engine_field_defaults_true() {
+        let json = r#"{
+            "locale":"zh-CN",
+            "theme":"system",
+            "hotkey":"Alt+Space",
+            "trigger_mode":"toggle",
+            "auto_paste":true,
+            "restore_clipboard":true,
+            "asr_server_url":"http://127.0.0.1:18000",
+            "asr_mode":"managed",
+            "model_path":"",
+            "repo_path":"D:\\repo",
+            "port":18000,
+            "denoise":"spectral",
+            "speaker_profile":"",
+            "kora_glossary_enabled":true,
+            "kora_server_url":"http://127.0.0.1:7788",
+            "custom_prompt":""
+        }"#;
+        let loaded: AppSettings = serde_json::from_str(json).unwrap();
+        assert!(loaded.auto_start_engine);
+        let disabled: AppSettings =
+            serde_json::from_str(r#"{"auto_start_engine":false}"#).unwrap();
+        assert!(!disabled.auto_start_engine);
     }
 
     #[test]

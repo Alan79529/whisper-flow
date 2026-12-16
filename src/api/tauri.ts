@@ -18,6 +18,7 @@ import {
 export const EVENT_STATE = "whisperflow://state";
 export const EVENT_LEVEL = "whisperflow://level";
 export const EVENT_HISTORY = "whisperflow://history-updated";
+export const EVENT_ENGINE = "whisperflow://engine";
 
 async function invokeSafe<T>(
   cmd: string,
@@ -140,4 +141,8 @@ export function onLevel(
 
 export function onHistoryUpdated(handler: () => void): Promise<UnlistenFn> {
   return subscribe(EVENT_HISTORY, () => handler());
+}
+
+export function onEngine(handler: () => void): Promise<UnlistenFn> {
+  return subscribe(EVENT_ENGINE, () => handler());
 }
