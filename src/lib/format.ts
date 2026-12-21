@@ -40,11 +40,21 @@ export function formatTimestamp(iso: string, locale: string): string {
 }
 
 export function padBars(bars: number[]): number[] {
-  const next = bars.slice(0, WAVEFORM_BAR_COUNT);
+  const next = bars.slice(-WAVEFORM_BAR_COUNT);
   while (next.length < WAVEFORM_BAR_COUNT) {
-    next.push(0.18);
+    next.unshift(0.18);
   }
   return next;
+}
+
+export function correctionDraft(
+  item: { text: string; edited_text: string },
+  draft: string | undefined,
+): string {
+  if (draft !== undefined) {
+    return draft;
+  }
+  return item.edited_text.trim().length > 0 ? item.edited_text : item.text;
 }
 
 export function invokeErrorMessage(error: unknown, fallback: string): string {
@@ -68,13 +78,35 @@ export function formatEngineError(message: string, locale: string): string {
   ) {
     return english
       ? "Local voice engine unreachable"
-      : "无法连接本地语音引擎 (127.0.0.1:18000)，请点击「启动引擎」或在语音引擎页检查模型路径";
+      : "无法连接本地语音引擎，请点击「启动引擎」或在语音引擎页检查模型路径";
   }
   if (lower.includes("timed out") || /\btimeout\b/.test(lower)) {
     return english ? "Transcription timed out" : "语音转写超时，请稍后重试";
   }
   if (lower.includes("429") || lower.includes("too many requests")) {
     return english ? "Voice engine busy (429)" : "语音引擎繁忙，请稍候再试";
+  }
+  if (lower.includes("503") || lower.includes("still loading")) {
+    return english
+      ? "Voice engine is still loading, please retry"
+      : "语音引擎正在加载模型，请稍候再试";
+  }
+  if (lower.includes("asr http 500") || /http 500\b/.test(lower) || lower.includes("internal error")) {
+    return english
+      ? "Voice engine error, check logs"
+      : "语音引擎内部错误，请查看引擎日志";
+  }
+  if (lower.includes("no default input") || lower.includes("no microphone")) {
+    return english ? "No microphone found" : "未检测到麦克风，请检查输入设备";
+  }
+  if (
+    lower.includes("microphone disconnected") ||
+    lower.includes("device is no longer available")
+  ) {
+    return english ? "Microphone disconnected" : "麦克风已断开，请重新连接后重试";
+  }
+  if (lower.includes("no speech") || (lower.includes("empty") && lower.includes("transcript"))) {
+    return english ? "No speech detected" : "未识别到有效语音，请靠近麦克风后重试";
   }
   return message;
 }

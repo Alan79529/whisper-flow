@@ -30,6 +30,7 @@ import {
 } from "../api/tauri";
 import { normalizeLocale, t, type Locale } from "../i18n";
 import {
+  correctionDraft,
   formatDuration,
   formatEngineError,
   formatLatency,
@@ -37,6 +38,7 @@ import {
   invokeErrorMessage,
 } from "../lib/format";
 import {
+  APP_VERSION,
   DEFAULT_SETTINGS,
   DOWN_HEALTH,
   EMPTY_DISCOVER,
@@ -52,6 +54,7 @@ import {
 } from "../types";
 
 type TabId = "history" | "hotkeys" | "engine";
+type Banner = { kind: "error" | "info"; text: string };
 
 function applyTheme(theme: string) {
   const prefersDark =
@@ -105,7 +108,7 @@ export function Dashboard() {
   const [query, setQuery] = useState("");
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [hotkeyDraft, setHotkeyDraft] = useState(DEFAULT_SETTINGS.hotkey);
-  const [hotkeyError, setHotkeyError] = useState<string | null>(null);
+  const [banner, setBanner] = useState<Banner | null>(null);
   const [glossary, setGlossary] = useState("");
   const [externalUrl, setExternalUrl] = useState(DEFAULT_SETTINGS.asr_server_url);
   const [logsOpen, setLogsOpen] = useState(false);
@@ -122,10 +125,11 @@ export function Dashboard() {
       setHotkeyDraft(saved.hotkey);
       setExternalUrl(saved.asr_server_url);
       applyTheme(saved.theme);
-      setHotkeyError(null);
+      setBanner(null);
       return saved;
     } catch (error) {
-      setHotkeyError(invokeErrorMessage(error, tx("hotkeyError")));
+      const fallback = "hotkey" in partial ? tx("hotkeyError") : tx("actionFailed");
+      setBanner({ kind: "error", text: invokeErrorMessage(error, fallback) });
       throw error;
     }
   }, [settings, tx]);
@@ -219,7 +223,7 @@ export function Dashboard() {
             <p className="text-[11px] font-semibold uppercase tracking-[0.22em] text-indigo-500">
               {tx("appName")}
             </p>
-            <h1 className="text-2xl font-semibold tracking-tight">v0.1.1</h1>
+            <h1 className="text-2xl font-semibold tracking-tight">v{APP_VERSION}</h1>
           </div>
           <div className="flex items-center gap-2">
             <div className="flex overflow-hidden rounded-full border border-stone-200 bg-white/80 p-0.5 text-xs font-semibold dark:border-white/10 dark:bg-white/5">
@@ -280,9 +284,17 @@ export function Dashboard() {
                 className="rounded-full bg-indigo-600 px-3 py-1 text-xs font-semibold text-white shadow-sm hover:bg-indigo-500"
                 onClick={() => {
                   void (async () => {
-                    const status = await startVoiceEngine();
-                    setEngine(status);
-                    setHealth(await checkAsrHealth());
+                    try {
+                      const status = await startVoiceEngine();
+                      setEngine(status);
+                      setHealth(await checkAsrHealth());
+                      setBanner(null);
+                    } catch (error) {
+                      setBanner({
+                        kind: "error",
+                        text: invokeErrorMessage(error, tx("engineStartFailed")),
+                      });
+                    }
                   })();
                 }}
               >
@@ -306,10 +318,23 @@ export function Dashboard() {
             <AudioLines className="size-4 text-indigo-500" />
             <span className="font-medium">{tx("liveTranscript")}:</span>
             <span className="truncate text-stone-600 dark:text-stone-300">
-              {snap.text || statusLabel}
+              {snap.state === "done" && snap.error ? snap.error : snap.text || statusLabel}
             </span>
           </div>
         </section>
+
+        {banner ? (
+          <p
+            role="alert"
+            className={`rounded-2xl px-4 py-3 text-sm ${
+              banner.kind === "error"
+                ? "bg-rose-50 text-rose-700 dark:bg-rose-400/15 dark:text-rose-200"
+                : "bg-sky-50 text-sky-800 dark:bg-sky-400/15 dark:text-sky-200"
+            }`}
+          >
+            {banner.text}
+          </p>
+        ) : null}
 
         <div role="tablist" className="flex gap-1 rounded-full bg-stone-200/70 p-1 dark:bg-white/10">
           {(
@@ -397,7 +422,7 @@ export function Dashboard() {
                       aria-label={tx("correctEditor")}
                       className="mt-1 w-full rounded-2xl border border-stone-200 bg-stone-50 px-3 py-2 text-sm outline-none focus:border-indigo-400 dark:border-white/10 dark:bg-black/30"
                       rows={2}
-                      value={drafts[item.id] ?? item.edited_text ?? item.text}
+                      value={correctionDraft(item, drafts[item.id])}
                       onChange={(event) =>
                         setDrafts((current) => ({ ...current, [item.id]: event.target.value }))
                       }
@@ -416,15 +441,23 @@ export function Dashboard() {
                       type="button"
                       className="inline-flex items-center gap-1 rounded-full bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white"
                       onClick={async () => {
-                        const corrected = (drafts[item.id] ?? item.edited_text ?? item.text).trim();
-                        await sendHistoryFeedback(item.id, corrected);
-                        setHistory((items) =>
-                          items.map((row) =>
-                            row.id === item.id
-                              ? { ...row, edited_text: corrected, feedback_sent: true }
-                              : row,
-                          ),
-                        );
+                        const corrected = correctionDraft(item, drafts[item.id]).trim();
+                        try {
+                          await sendHistoryFeedback(item.id, corrected);
+                          setHistory((items) =>
+                            items.map((row) =>
+                              row.id === item.id
+                                ? { ...row, edited_text: corrected, feedback_sent: true }
+                                : row,
+                            ),
+                          );
+                          setBanner(null);
+                        } catch (error) {
+                          setBanner({
+                            kind: "error",
+                            text: invokeErrorMessage(error, tx("m4Failed")),
+                          });
+                        }
                       }}
                     >
                       <Check className="size-3.5" />
@@ -486,11 +519,6 @@ export function Dashboard() {
                   {tx("saveHotkey")}
                 </button>
               </div>
-              {hotkeyError ? (
-                <p className="mt-2 text-sm text-rose-600">
-                  {tx("hotkeyError")}: {hotkeyError}
-                </p>
-              ) : null}
             </div>
 
             <div className="grid gap-3 md:grid-cols-2">
@@ -530,6 +558,28 @@ export function Dashboard() {
               label={tx("restoreClipboard")}
               onChange={(restore_clipboard) => void persist({ restore_clipboard })}
             />
+            <label className="block rounded-2xl border border-stone-200/80 bg-white/70 px-4 py-3 text-xs font-semibold text-stone-500 dark:border-white/10 dark:bg-white/5">
+              {tx("restoreDelay")}
+              <input
+                type="number"
+                min={50}
+                max={2000}
+                aria-label={tx("restoreDelay")}
+                className="mt-1 w-32 rounded-2xl border border-stone-200 px-3 py-2 text-sm dark:border-white/10 dark:bg-black/30"
+                value={settings.clipboard_restore_ms}
+                onChange={(event) =>
+                  setSettings((current) => ({
+                    ...current,
+                    clipboard_restore_ms: Number(event.target.value) || 0,
+                  }))
+                }
+                onBlur={(event) =>
+                  void persist({
+                    clipboard_restore_ms: Number(event.target.value) || 300,
+                  }).catch(() => undefined)
+                }
+              />
+            </label>
 
             <div className="rounded-3xl border border-stone-200/80 bg-white/90 p-4 dark:border-white/10 dark:bg-white/5">
               <h2 className="text-sm font-semibold">{tx("koraTitle")}</h2>
@@ -548,17 +598,32 @@ export function Dashboard() {
                   onChange={(event) =>
                     setSettings((current) => ({ ...current, kora_server_url: event.target.value }))
                   }
-                  onBlur={() => void persist({ kora_server_url: settings.kora_server_url })}
+                  onBlur={(event) =>
+                    void persist({ kora_server_url: event.target.value }).catch(() => undefined)
+                  }
                 />
               </label>
               <button
                 type="button"
                 className="mt-3 rounded-full bg-stone-900 px-4 py-2 text-sm font-semibold text-white dark:bg-white dark:text-stone-900"
                 onClick={async () => {
-                  if (settings.kora_server_url !== DEFAULT_SETTINGS.kora_server_url) {
+                  try {
                     await persist({ kora_server_url: settings.kora_server_url });
+                    const terms = await checkKoraGlossary();
+                    if (!terms.trim()) {
+                      setGlossary("");
+                      setBanner({ kind: "info", text: tx("glossaryEmpty") });
+                    } else {
+                      setGlossary(terms);
+                      setBanner(null);
+                    }
+                  } catch (error) {
+                    setGlossary("");
+                    setBanner({
+                      kind: "error",
+                      text: invokeErrorMessage(error, tx("koraOffline")),
+                    });
                   }
-                  setGlossary(await checkKoraGlossary());
                 }}
               >
                 {tx("testGlossary")}
@@ -766,9 +831,17 @@ export function Dashboard() {
                 type="button"
                 className="rounded-full bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white"
                 onClick={async () => {
-                  const status = await startVoiceEngine();
-                  setEngine(status);
-                  setLogsOpen(true);
+                  try {
+                    const status = await startVoiceEngine();
+                    setEngine(status);
+                    setLogsOpen(true);
+                    setBanner(null);
+                  } catch (error) {
+                    setBanner({
+                      kind: "error",
+                      text: invokeErrorMessage(error, tx("engineStartFailed")),
+                    });
+                  }
                 }}
               >
                 {tx("startEngine")}
@@ -777,7 +850,15 @@ export function Dashboard() {
                 type="button"
                 className="rounded-full border border-stone-200 px-5 py-2.5 text-sm font-semibold dark:border-white/10"
                 onClick={async () => {
-                  setEngine(await stopVoiceEngine());
+                  try {
+                    setEngine(await stopVoiceEngine());
+                    setBanner(null);
+                  } catch (error) {
+                    setBanner({
+                      kind: "error",
+                      text: invokeErrorMessage(error, tx("actionFailed")),
+                    });
+                  }
                 }}
               >
                 {tx("stopEngine")}

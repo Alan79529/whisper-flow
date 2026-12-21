@@ -54,6 +54,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_clipboard_restore_ms() -> u64 {
+    300
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppSettings {
@@ -63,6 +67,8 @@ pub struct AppSettings {
     pub trigger_mode: String,
     pub auto_paste: bool,
     pub restore_clipboard: bool,
+    #[serde(default = "default_clipboard_restore_ms")]
+    pub clipboard_restore_ms: u64,
     pub asr_server_url: String,
     pub asr_mode: String,
     pub model_path: String,
@@ -86,6 +92,7 @@ impl Default for AppSettings {
             trigger_mode: "toggle".into(),
             auto_paste: true,
             restore_clipboard: true,
+            clipboard_restore_ms: default_clipboard_restore_ms(),
             asr_server_url: "http://127.0.0.1:18000".into(),
             asr_mode: "managed".into(),
             model_path: String::new(),
@@ -127,6 +134,7 @@ impl AppSettings {
         if self.asr_mode == "managed" {
             self.asr_server_url = format!("http://127.0.0.1:{}", self.port);
         }
+        self.clipboard_restore_ms = self.clipboard_restore_ms.clamp(50, 2_000);
         self
     }
 }
@@ -229,6 +237,7 @@ mod tests {
         assert_eq!(s.trigger_mode, "toggle");
         assert!(s.auto_paste);
         assert!(s.restore_clipboard);
+        assert_eq!(s.clipboard_restore_ms, 300);
         assert_eq!(s.asr_server_url, "http://127.0.0.1:18000");
         assert_eq!(s.asr_mode, "managed");
         assert_eq!(s.repo_path, DEFAULT_REPO_PATH);
@@ -263,6 +272,7 @@ mod tests {
         }"#;
         let loaded: AppSettings = serde_json::from_str(json).unwrap();
         assert!(loaded.auto_start_engine);
+        assert_eq!(loaded.clipboard_restore_ms, 300);
         let disabled: AppSettings =
             serde_json::from_str(r#"{"auto_start_engine":false}"#).unwrap();
         assert!(!disabled.auto_start_engine);

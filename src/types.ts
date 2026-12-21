@@ -6,6 +6,7 @@ export interface AppSettings {
   trigger_mode: string;
   auto_paste: boolean;
   restore_clipboard: boolean;
+  clipboard_restore_ms: number;
   asr_server_url: string;
   asr_mode: string;
   model_path: string;
@@ -77,6 +78,8 @@ export interface EngineStatus {
   asr_mode: string;
 }
 
+export const APP_VERSION = "0.1.2";
+
 export const DEFAULT_REPO_PATH =
   "D:\\VscodeProject\\Python\\Project\\whisper-cs-asr";
 
@@ -87,6 +90,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   trigger_mode: "toggle",
   auto_paste: true,
   restore_clipboard: true,
+  clipboard_restore_ms: 300,
   asr_server_url: "http://127.0.0.1:18000",
   asr_mode: "managed",
   model_path: "",

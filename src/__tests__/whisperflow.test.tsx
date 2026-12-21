@@ -1,12 +1,12 @@
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import App from "../App";
 import { EVENT_ENGINE, EVENT_LEVEL, EVENT_STATE } from "../api/tauri";
-import { formatEngineError } from "../lib/format";
-import { DEFAULT_SETTINGS, type AppSettings, type HistoryItem } from "../types";
+import { correctionDraft, formatEngineError, padBars } from "../lib/format";
+import { APP_VERSION, DEFAULT_SETTINGS, WAVEFORM_BAR_COUNT, type AppSettings, type HistoryItem } from "../types";
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(),
@@ -166,6 +166,7 @@ describe("WhisperFlow Slice B", () => {
   afterEach(() => {
     cleanup();
     window.location.hash = "";
+    vi.useRealTimers();
     vi.clearAllMocks();
   });
 
@@ -197,6 +198,20 @@ describe("WhisperFlow Slice B", () => {
       },
     });
     expect(screen.getAllByTestId("waveform-bar")).toHaveLength(14);
+
+    act(() => {
+      levelHandler?.({
+        payload: {
+          level: 0.9,
+          bars: [
+            ...Array.from({ length: 10 }, () => 0.2),
+            ...Array.from({ length: 14 }, () => 1),
+          ],
+        },
+      });
+    });
+    const heights = screen.getAllByTestId("waveform-bar").map((bar) => bar.getAttribute("style"));
+    expect(heights.every((style) => style?.includes("100%"))).toBe(true);
 
     stateHandler?.({
       payload: {
@@ -241,11 +256,12 @@ describe("WhisperFlow Slice B", () => {
       "aria-selected",
       "true",
     );
-    expect(await screen.findByText("原始转写 Multi-UAV")).toBeInTheDocument();
+    expect(await screen.findByText("原始转写 Multi-UAV", { selector: "p" })).toBeInTheDocument();
     expect(screen.getByText(/410 ms/)).toBeInTheDocument();
     expect(screen.getByText("已粘贴")).toBeInTheDocument();
 
     const editor = await screen.findByLabelText("纠错文本");
+    expect(editor).toHaveValue("原始转写 Multi-UAV");
     await user.clear(editor);
     await user.type(editor, "Multi-UAV 协同 MAPPO");
     await user.click(screen.getByRole("button", { name: "纠错回流 M4" }));
@@ -289,6 +305,14 @@ describe("WhisperFlow Slice B", () => {
 
     await user.click(screen.getByRole("button", { name: "测试拉取热词" }));
     await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "update_settings",
+        expect.objectContaining({
+          settings: expect.objectContaining({
+            kora_server_url: DEFAULT_SETTINGS.kora_server_url,
+          }),
+        }),
+      );
       expect(invokeMock).toHaveBeenCalledWith("check_kora_glossary");
     });
     expect(await screen.findByText(/Multi-UAV, MEC, MAPPO/)).toBeInTheDocument();
@@ -334,7 +358,7 @@ describe("WhisperFlow Slice B", () => {
     const user = userEvent.setup();
     render(<App />);
     const dashboard = await screen.findByTestId("whisperflow-dashboard");
-    expect(within(dashboard).getByText("v0.1.1")).toBeInTheDocument();
+    expect(within(dashboard).getByText(`v${APP_VERSION}`)).toBeInTheDocument();
     expect(within(dashboard).getByText("语音引擎未就绪")).toBeInTheDocument();
     expect(
       within(dashboard).getByRole("button", { name: "⚡ 一键启动引擎" }),
@@ -382,10 +406,15 @@ describe("WhisperFlow Slice B", () => {
     expect(formatEngineError(raw, "en")).toBe("Local voice engine unreachable");
     expect(formatEngineError("operation timed out", "en")).toBe("Transcription timed out");
     expect(formatEngineError("ASR HTTP 429: busy", "en")).toBe("Voice engine busy (429)");
+    expect(formatEngineError(raw, "zh-CN")).not.toContain("127.0.0.1:18000");
+    expect(formatEngineError("ASR HTTP 503: loading", "en")).toBe(
+      "Voice engine is still loading, please retry",
+    );
+    expect(formatEngineError("ASR HTTP 500: boom", "zh-CN")).toContain("内部错误");
 
     const { listeners } = createState();
     render(<App />);
-    await screen.findByText("原始转写 Multi-UAV");
+    await screen.findByText("原始转写 Multi-UAV", { selector: "p" });
     await waitFor(() => {
       expect(listeners[EVENT_STATE]).toBeTypeOf("function");
     });
@@ -400,5 +429,80 @@ describe("WhisperFlow Slice B", () => {
     });
     expect(screen.queryByText(/error sending request for url/)).not.toBeInTheDocument();
     expect(await screen.findByText(/无法连接本地语音引擎/)).toBeInTheDocument();
+  });
+
+  it("ticks the floating pill timer while recording", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    window.location.hash = "#pill";
+    render(<App />);
+    expect(await screen.findByText("00:04")).toBeInTheDocument();
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(screen.getByText("00:05")).toBeInTheDocument();
+  });
+
+  it("shows M4 action errors on the history tab", async () => {
+    const user = userEvent.setup();
+    const previous = invokeMock.getMockImplementation();
+    invokeMock.mockImplementation(async (cmd: string, args?: object) => {
+      if (cmd === "send_history_feedback") {
+        throw "voice engine offline";
+      }
+      return previous?.(cmd, args as never);
+    });
+    render(<App />);
+    const editor = await screen.findByLabelText("纠错文本");
+    await user.clear(editor);
+    await user.type(editor, "Multi-UAV");
+    await user.click(screen.getByRole("button", { name: "纠错回流 M4" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("voice engine offline");
+    expect(screen.getByRole("tab", { name: "听写历史" })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("shows bilingual feedback when the Kora glossary is empty or offline", async () => {
+    const user = userEvent.setup();
+    const previous = invokeMock.getMockImplementation();
+    invokeMock.mockImplementation(async (cmd: string, args?: object) => {
+      if (cmd === "check_kora_glossary") {
+        return "";
+      }
+      return previous?.(cmd, args as never);
+    });
+    render(<App />);
+    await user.click(await screen.findByRole("tab", { name: "快捷键与注入" }));
+    await user.click(screen.getByRole("button", { name: "测试拉取热词" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Kora 在线，但词表为空");
+
+    invokeMock.mockImplementation(async (cmd: string, args?: object) => {
+      if (cmd === "check_kora_glossary") {
+        throw "kora unreachable";
+      }
+      return previous?.(cmd, args as never);
+    });
+    await user.click(screen.getByRole("button", { name: "测试拉取热词" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("kora unreachable");
+  });
+});
+
+describe("format helpers", () => {
+  it("takes the newest waveform bars", () => {
+    const bars = Array.from({ length: 24 }, (_, index) => index + 1);
+    const newest = padBars(bars);
+    expect(newest).toHaveLength(WAVEFORM_BAR_COUNT);
+    expect(newest[0]).toBe(11);
+    expect(newest[13]).toBe(24);
+  });
+
+  it("falls back to original text when edited_text is empty", () => {
+    expect(
+      correctionDraft({ text: "原始转写 Multi-UAV", edited_text: "" }, undefined),
+    ).toBe("原始转写 Multi-UAV");
+    expect(
+      correctionDraft({ text: "原始转写", edited_text: "已纠正" }, undefined),
+    ).toBe("已纠正");
+    expect(
+      correctionDraft({ text: "原始转写", edited_text: "" }, "草稿"),
+    ).toBe("草稿");
   });
 });

@@ -1,5 +1,6 @@
-use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::collections::VecDeque;
+use std::f32::consts::{FRAC_1_SQRT_2, PI};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -9,9 +10,40 @@ use cpal::{Sample, SampleFormat, SizedSample, StreamConfig};
 const TARGET_RATE: u32 = 16_000;
 const LEVEL_INTERVAL: Duration = Duration::from_millis(40);
 const BAR_COUNT: usize = 24;
+pub const MAX_RECORD_SECS: u64 = 120;
+pub const MIN_SPEECH_MS: u64 = 300;
+pub const SILENCE_RMS: f32 = 0.008;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecorderError {
+    TooShort,
+    Silence,
+}
+
+impl RecorderError {
+    pub fn to_user_message(&self, locale: &str) -> String {
+        let english = is_english(locale);
+        match self {
+            Self::TooShort => {
+                if english {
+                    "Recording too short, hold a bit longer".into()
+                } else {
+                    "录音太短，请按住多说一会儿".into()
+                }
+            }
+            Self::Silence => {
+                if english {
+                    "No speech detected, try again closer to the mic".into()
+                } else {
+                    "未检测到有效语音，请靠近麦克风后重试".into()
+                }
+            }
+        }
+    }
+}
 
 pub struct AudioRecorder {
-    stop_tx: mpsc::Sender<()>,
+    stop_tx: std::sync::mpsc::Sender<()>,
     native: Arc<Mutex<Vec<f32>>>,
     src_rate: u32,
     started_at: Instant,
@@ -19,18 +51,19 @@ pub struct AudioRecorder {
 }
 
 impl AudioRecorder {
-    pub fn start<F>(on_level: F) -> Result<Self, String>
+    pub fn start<L, E>(on_level: L, on_error: E) -> Result<Self, String>
     where
-        F: Fn(f32, Vec<f32>) + Send + 'static,
+        L: Fn(f32, Vec<f32>) + Send + 'static,
+        E: Fn(String) + Send + 'static,
     {
-        let (ready_tx, ready_rx) = mpsc::channel();
-        let (stop_tx, stop_rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel();
         let native = Arc::new(Mutex::new(Vec::new()));
         let native_thread = Arc::clone(&native);
 
         let worker = thread::Builder::new()
             .name("whisper-flow-audio".into())
-            .spawn(move || match open_input_stream(on_level, native_thread) {
+            .spawn(move || match open_input_stream(on_level, on_error, native_thread) {
                 Ok((_stream, rate)) => {
                     let _ = ready_tx.send(Ok(rate));
                     let _ = stop_rx.recv();
@@ -51,6 +84,11 @@ impl AudioRecorder {
             }
         };
 
+        {
+            let mut buf = native.lock().unwrap_or_else(PoisonError::into_inner);
+            buf.reserve(max_samples_for_rate(src_rate));
+        }
+
         Ok(Self {
             stop_tx,
             native,
@@ -60,18 +98,22 @@ impl AudioRecorder {
         })
     }
 
-    pub fn stop_and_encode_wav(mut self) -> Result<(Vec<u8>, u64), String> {
+    pub fn stop_and_encode_wav(mut self) -> Result<(Vec<u8>, u64), RecorderError> {
         self.shutdown_worker();
         let native = self
             .native
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .clone();
         let resampled = resample_to_16k(&native, self.src_rate);
         let pcm: Vec<i16> = resampled.iter().copied().map(f32_to_i16).collect();
         let elapsed_ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         let sample_ms = (pcm.len() as u64).saturating_mul(1000) / u64::from(TARGET_RATE);
-        Ok((encode_wav_16k_mono(&pcm), elapsed_ms.max(sample_ms)))
+        let duration_ms = elapsed_ms.max(sample_ms);
+        if let Some(reason) = reject_unusable_audio(&pcm, duration_ms) {
+            return Err(reason);
+        }
+        Ok((encode_wav_16k_mono(&pcm), duration_ms))
     }
 
     fn shutdown_worker(&mut self) {
@@ -88,12 +130,106 @@ impl Drop for AudioRecorder {
     }
 }
 
-fn open_input_stream<F>(
-    on_level: F,
+fn is_english(locale: &str) -> bool {
+    locale.to_ascii_lowercase().starts_with("en")
+}
+
+pub fn format_audio_user_error(error: &str, locale: &str) -> String {
+    let english = is_english(locale);
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("no default input") {
+        return if english {
+            "No microphone found".into()
+        } else {
+            "未检测到麦克风，请检查输入设备".into()
+        };
+    }
+    if lower.contains("timed out opening") {
+        return if english {
+            "Timed out opening the microphone".into()
+        } else {
+            "打开麦克风超时，请重试".into()
+        };
+    }
+    if lower.contains("not available")
+        || lower.contains("disconnected")
+        || lower.contains("unplugged")
+        || lower.contains("device")
+        || lower.contains("stream")
+    {
+        return if english {
+            "Microphone disconnected".into()
+        } else {
+            "麦克风已断开，请重新连接后重试".into()
+        };
+    }
+    if lower.contains("audio thread") {
+        return if english {
+            "Could not start recording".into()
+        } else {
+            "无法启动录音，请重试".into()
+        };
+    }
+    if english {
+        "Microphone error".into()
+    } else {
+        "麦克风出错，请重试".into()
+    }
+}
+
+pub fn format_max_duration_notice(locale: &str) -> String {
+    if is_english(locale) {
+        "Reached the 2-minute limit, transcribing…".into()
+    } else {
+        "已达 2 分钟上限，正在转写…".into()
+    }
+}
+
+pub fn max_samples_for_rate(src_rate: u32) -> usize {
+    (src_rate as usize).saturating_mul(MAX_RECORD_SECS as usize)
+}
+
+pub fn append_capped(dst: &mut Vec<f32>, src: &[f32], max_samples: usize) {
+    let room = max_samples.saturating_sub(dst.len());
+    if room == 0 {
+        return;
+    }
+    let n = src.len().min(room);
+    dst.extend_from_slice(&src[..n]);
+}
+
+pub fn pcm_rms(pcm: &[i16]) -> f32 {
+    if pcm.is_empty() {
+        return 0.0;
+    }
+    let sum: f32 = pcm
+        .iter()
+        .map(|sample| {
+            let x = f32::from(*sample) / 32768.0;
+            x * x
+        })
+        .sum();
+    (sum / pcm.len() as f32).sqrt()
+}
+
+pub fn reject_unusable_audio(pcm: &[i16], duration_ms: u64) -> Option<RecorderError> {
+    if pcm.is_empty() || duration_ms < MIN_SPEECH_MS {
+        return Some(RecorderError::TooShort);
+    }
+    if pcm_rms(pcm) < SILENCE_RMS {
+        return Some(RecorderError::Silence);
+    }
+    None
+}
+
+fn open_input_stream<L, E>(
+    on_level: L,
+    on_error: E,
     native: Arc<Mutex<Vec<f32>>>,
 ) -> Result<(cpal::Stream, u32), String>
 where
-    F: Fn(f32, Vec<f32>) + Send + 'static,
+    L: Fn(f32, Vec<f32>) + Send + 'static,
+    E: Fn(String) + Send + 'static,
 {
     let host = cpal::default_host();
     let device = host
@@ -106,17 +242,19 @@ where
     let config: StreamConfig = supported.into();
     let src_rate = config.sample_rate.0;
     let channels = config.channels.max(1);
-    let err_fn = |err| eprintln!("whisper-flow audio stream error: {err}");
+    let err_fn = move |err: cpal::StreamError| {
+        on_error(format!("{err}"));
+    };
 
     let stream = match sample_format {
         SampleFormat::F32 => {
-            build_stream::<f32, _>(&device, &config, channels, src_rate, native, on_level, err_fn)?
+            build_stream::<f32, _, _>(&device, &config, channels, src_rate, native, on_level, err_fn)?
         }
         SampleFormat::I16 => {
-            build_stream::<i16, _>(&device, &config, channels, src_rate, native, on_level, err_fn)?
+            build_stream::<i16, _, _>(&device, &config, channels, src_rate, native, on_level, err_fn)?
         }
         SampleFormat::U16 => {
-            build_stream::<u16, _>(&device, &config, channels, src_rate, native, on_level, err_fn)?
+            build_stream::<u16, _, _>(&device, &config, channels, src_rate, native, on_level, err_fn)?
         }
         other => return Err(format!("unsupported sample format: {other}")),
     };
@@ -124,37 +262,40 @@ where
     Ok((stream, src_rate))
 }
 
-fn build_stream<T, F>(
+fn build_stream<T, L, ErrFn>(
     device: &cpal::Device,
     config: &StreamConfig,
     channels: u16,
     src_rate: u32,
     native: Arc<Mutex<Vec<f32>>>,
-    on_level: F,
-    err_fn: impl Fn(cpal::StreamError) + Send + 'static,
+    on_level: L,
+    err_fn: ErrFn,
 ) -> Result<cpal::Stream, String>
 where
     T: Sample + SizedSample + Send + 'static,
     f32: cpal::FromSample<T>,
-    F: Fn(f32, Vec<f32>) + Send + 'static,
+    L: Fn(f32, Vec<f32>) + Send + 'static,
+    ErrFn: FnMut(cpal::StreamError) + Send + 'static,
 {
     let window = ((src_rate as f32) * 0.04).max(1.0) as usize;
     let mut pending: Vec<f32> = Vec::with_capacity(window);
+    let mut mono_scratch = Vec::new();
     let mut smoothed = 0.0_f32;
-    let mut bars_hist: std::collections::VecDeque<f32> = std::collections::VecDeque::with_capacity(BAR_COUNT);
+    let mut bars_hist: VecDeque<f32> = VecDeque::with_capacity(BAR_COUNT);
     let mut last_emit = Instant::now();
     let ch = usize::from(channels.max(1));
+    let max_samples = max_samples_for_rate(src_rate);
 
     device
         .build_input_stream(
             config,
             move |data: &[T], _| {
-                let frames = mix_to_mono(data, ch);
-                native
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .extend_from_slice(&frames);
-                pending.extend_from_slice(&frames);
+                mix_to_mono_into(data, ch, &mut mono_scratch);
+                {
+                    let mut buf = native.lock().unwrap_or_else(PoisonError::into_inner);
+                    append_capped(&mut buf, &mono_scratch, max_samples);
+                }
+                pending.extend_from_slice(&mono_scratch);
                 let due = last_emit.elapsed() >= LEVEL_INTERVAL || pending.len() >= window;
                 if !due || pending.is_empty() {
                     return;
@@ -176,20 +317,21 @@ where
         .map_err(|e| format!("build input stream: {e}"))
 }
 
-fn mix_to_mono<T>(data: &[T], channels: usize) -> Vec<f32>
+fn mix_to_mono_into<T>(data: &[T], channels: usize, out: &mut Vec<f32>)
 where
     T: Sample,
     f32: cpal::FromSample<T>,
 {
+    out.clear();
     if channels == 0 {
-        return Vec::new();
+        return;
     }
-    data.chunks(channels)
-        .map(|frame| {
-            let sum: f32 = frame.iter().copied().map(f32::from_sample).sum();
-            sum / channels as f32
-        })
-        .collect()
+    let frames = data.len() / channels;
+    out.reserve(frames);
+    for frame in data.chunks(channels).take(frames) {
+        let sum: f32 = frame.iter().copied().map(f32::from_sample).sum();
+        out.push(sum / channels as f32);
+    }
 }
 
 fn rms_level(samples: &[f32]) -> f32 {
@@ -200,7 +342,7 @@ fn rms_level(samples: &[f32]) -> f32 {
     (sum / samples.len() as f32).sqrt().clamp(0.0, 1.0)
 }
 
-fn pad_bars(hist: &std::collections::VecDeque<f32>, n: usize) -> Vec<f32> {
+fn pad_bars(hist: &VecDeque<f32>, n: usize) -> Vec<f32> {
     let mut bars = vec![0.0; n];
     let take = hist.len().min(n);
     if take == 0 {
@@ -217,6 +359,62 @@ pub fn f32_to_i16(sample: f32) -> i16 {
     scaled as i16
 }
 
+struct Biquad {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: f32,
+    z2: f32,
+}
+
+impl Biquad {
+    fn butterworth_lowpass(sample_rate: f32, cutoff: f32) -> Self {
+        let clamped = cutoff.clamp(10.0, sample_rate * 0.45);
+        let w0 = 2.0 * PI * clamped / sample_rate;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / (2.0 * FRAC_1_SQRT_2);
+        let b0 = (1.0 - cos_w0) / 2.0;
+        let b1 = 1.0 - cos_w0;
+        let b2 = (1.0 - cos_w0) / 2.0;
+        let a0 = 1.0 + alpha;
+        let a1 = -2.0 * cos_w0;
+        let a2 = 1.0 - alpha;
+        Self {
+            b0: b0 / a0,
+            b1: b1 / a0,
+            b2: b2 / a0,
+            a1: a1 / a0,
+            a2: a2 / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    fn process(&mut self, x: f32) -> f32 {
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        y
+    }
+}
+
+fn anti_alias_lowpass(samples: &[f32], src_rate: u32) -> Vec<f32> {
+    if samples.is_empty() || src_rate <= TARGET_RATE {
+        return samples.to_vec();
+    }
+    let sr = src_rate as f32;
+    let cutoff = (TARGET_RATE as f32 * 0.45).min(sr * 0.45);
+    let mut stage1 = Biquad::butterworth_lowpass(sr, cutoff);
+    let mut stage2 = Biquad::butterworth_lowpass(sr, cutoff);
+    samples
+        .iter()
+        .map(|&x| stage2.process(stage1.process(x)))
+        .collect()
+}
+
 pub fn resample_to_16k(samples: &[f32], src_rate: u32) -> Vec<f32> {
     if samples.is_empty() || src_rate == 0 {
         return Vec::new();
@@ -224,22 +422,23 @@ pub fn resample_to_16k(samples: &[f32], src_rate: u32) -> Vec<f32> {
     if src_rate == TARGET_RATE {
         return samples.to_vec();
     }
+    let filtered = anti_alias_lowpass(samples, src_rate);
     let ratio = f64::from(src_rate) / f64::from(TARGET_RATE);
     if !ratio.is_finite() || ratio <= 0.0 {
         return Vec::new();
     }
-    let out_len = ((samples.len() as f64) / ratio).round() as usize;
+    let out_len = ((filtered.len() as f64) / ratio).round() as usize;
     if out_len == 0 {
         return Vec::new();
     }
-    let last = samples.len() - 1;
+    let last = filtered.len() - 1;
     let mut out = Vec::with_capacity(out_len);
     for i in 0..out_len {
         let src_pos = i as f64 * ratio;
         let idx = src_pos.floor() as usize;
         let frac = (src_pos - idx as f64) as f32;
-        let a = samples[idx.min(last)];
-        let b = samples[(idx + 1).min(last)];
+        let a = filtered[idx.min(last)];
+        let b = filtered[(idx + 1).min(last)];
         out.push(a + (b - a) * frac);
     }
     out
@@ -279,6 +478,13 @@ mod tests {
         u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
     }
 
+    fn sine(rate: u32, hz: f32, secs: f32) -> Vec<f32> {
+        let n = (rate as f32 * secs) as usize;
+        (0..n)
+            .map(|i| (2.0 * PI * hz * (i as f32) / rate as f32).sin())
+            .collect()
+    }
+
     #[test]
     fn resample_identity_at_16k() {
         let src = vec![0.0, 0.5, -0.25, 1.0];
@@ -300,6 +506,58 @@ mod tests {
         assert!(resample_to_16k(&[], 16_000).is_empty());
         assert!(resample_to_16k(&[0.1, 0.2], 0).is_empty());
         assert_eq!(resample_to_16k(&[0.42], 16_000), vec![0.42]);
+    }
+
+    #[test]
+    fn downsample_attenuates_ultrasonic_content() {
+        let src = sine(48_000, 12_000.0, 0.05);
+        let out = resample_to_16k(&src, 48_000);
+        let rms = rms_level(&out);
+        assert!(rms < 0.20, "12 kHz should be filtered, rms={rms}");
+    }
+
+    #[test]
+    fn downsample_keeps_speech_band() {
+        let src = sine(48_000, 1_000.0, 0.05);
+        let out = resample_to_16k(&src, 48_000);
+        let rms = rms_level(&out);
+        assert!(rms > 0.40, "1 kHz should pass, rms={rms}");
+    }
+
+    #[test]
+    fn rejects_short_audio() {
+        let pcm = vec![8_000_i16; 160];
+        assert_eq!(
+            reject_unusable_audio(&pcm, 10),
+            Some(RecorderError::TooShort)
+        );
+        assert_eq!(reject_unusable_audio(&[], 1_000), Some(RecorderError::TooShort));
+    }
+
+    #[test]
+    fn rejects_silence() {
+        let pcm = vec![0_i16; 16_000];
+        assert_eq!(
+            reject_unusable_audio(&pcm, 1_000),
+            Some(RecorderError::Silence)
+        );
+    }
+
+    #[test]
+    fn accepts_speech_like_audio() {
+        let pcm = vec![8_000_i16; 16_000];
+        assert_eq!(reject_unusable_audio(&pcm, 1_000), None);
+    }
+
+    #[test]
+    fn append_capped_does_not_grow_past_max() {
+        let mut buf = vec![0.0; 8];
+        append_capped(&mut buf, &[1.0; 100], 10);
+        assert_eq!(buf.len(), 10);
+        append_capped(&mut buf, &[1.0; 100], 10);
+        assert_eq!(buf.len(), 10);
+        assert_eq!(max_samples_for_rate(16_000), 16_000 * MAX_RECORD_SECS as usize);
+        assert_eq!(MAX_RECORD_SECS, 120);
     }
 
     #[test]
@@ -338,5 +596,22 @@ mod tests {
         assert_eq!(f32_to_i16(0.0), 0);
         assert_eq!(f32_to_i16(2.0), 32767);
         assert_eq!(f32_to_i16(-2.0), -32767);
+    }
+
+    #[test]
+    fn audio_errors_are_localized() {
+        assert_eq!(
+            format_audio_user_error("no default input device", "zh-CN"),
+            "未检测到麦克风，请检查输入设备"
+        );
+        assert_eq!(
+            format_audio_user_error("Device is no longer available", "en"),
+            "Microphone disconnected"
+        );
+        assert_eq!(
+            RecorderError::TooShort.to_user_message("en"),
+            "Recording too short, hold a bit longer"
+        );
+        assert!(format_max_duration_notice("zh-CN").contains("2 分钟"));
     }
 }

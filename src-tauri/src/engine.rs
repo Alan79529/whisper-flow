@@ -225,7 +225,15 @@ pub fn discover_models_in(roots: &[PathBuf], repo_path: &str) -> DiscoverResult 
     }
 }
 
-fn model_dir_display_name(dir: &Path, fallback: &str) -> String {
+pub fn history_model_label(model_path: &str) -> String {
+    let trimmed = strip_windows_prefix(model_path);
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    model_dir_display_name(Path::new(&trimmed), &trimmed)
+}
+
+pub fn model_dir_display_name(dir: &Path, fallback: &str) -> String {
     let basename = dir
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -298,11 +306,74 @@ pub fn format_transcribe_busy_error(locale: &str) -> String {
     }
 }
 
-pub fn format_transcribe_http_error(status: u16, body: &str, locale: &str) -> String {
-    if status == 429 {
-        format_transcribe_busy_error(locale)
+pub fn format_transcribe_loading_error(locale: &str) -> String {
+    if is_english_locale(locale) {
+        "Voice engine is still loading, please retry".into()
     } else {
-        format!("ASR HTTP {status}: {body}")
+        "语音引擎正在加载模型，请稍候再试".into()
+    }
+}
+
+pub fn format_transcribe_server_error(locale: &str) -> String {
+    if is_english_locale(locale) {
+        "Voice engine error, check logs".into()
+    } else {
+        "语音引擎内部错误，请查看引擎日志".into()
+    }
+}
+
+pub fn format_empty_transcript(locale: &str) -> String {
+    if is_english_locale(locale) {
+        "No speech detected".into()
+    } else {
+        "未识别到有效语音，请靠近麦克风后重试".into()
+    }
+}
+
+pub fn format_engine_start_error(error: &str, locale: &str) -> String {
+    if is_english_locale(locale) {
+        format!("Could not start the local voice engine: {error}")
+    } else {
+        format!("无法启动本地语音引擎：{error}")
+    }
+}
+
+pub fn format_engine_wake_timeout(locale: &str) -> String {
+    if is_english_locale(locale) {
+        "Voice engine start timed out, check engine logs".into()
+    } else {
+        "语音引擎启动超时，请查看引擎日志".into()
+    }
+}
+
+pub fn format_kora_offline(locale: &str) -> String {
+    if is_english_locale(locale) {
+        "Kora is offline, start the knowledge base and retry".into()
+    } else {
+        "无法连接 Kora，请确认知识库服务已启动".into()
+    }
+}
+
+pub fn format_paste_fallback(locale: &str) -> String {
+    if is_english_locale(locale) {
+        "Copied, press Ctrl+V".into()
+    } else {
+        "已复制到剪贴板，请按 Ctrl+V 粘贴".into()
+    }
+}
+
+pub fn format_transcribe_http_error(status: u16, _body: &str, locale: &str) -> String {
+    match status {
+        429 => format_transcribe_busy_error(locale),
+        503 => format_transcribe_loading_error(locale),
+        500 => format_transcribe_server_error(locale),
+        _ => {
+            if is_english_locale(locale) {
+                format!("Voice engine HTTP {status}")
+            } else {
+                format!("语音引擎返回错误 ({status})")
+            }
+        }
     }
 }
 
@@ -556,26 +627,26 @@ pub async fn check_asr_health(url: &str) -> HealthStatus {
     }
 }
 
-pub async fn fetch_kora_glossary(kora_url: &str) -> String {
+pub async fn fetch_kora_glossary(kora_url: &str) -> Result<String, String> {
     let client = match reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_millis(800))
         .build()
     {
         Ok(c) => c,
-        Err(_) => return String::new(),
+        Err(error) => return Err(error.to_string()),
     };
     let endpoint = format!("{}/v1/glossary", trim_slash(kora_url));
-    let Ok(resp) = client.get(endpoint).send().await else {
-        return String::new();
-    };
+    let resp = client
+        .get(endpoint)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
-        return String::new();
+        return Err(format!("kora HTTP {}", resp.status().as_u16()));
     }
-    let Ok(body) = resp.text().await else {
-        return String::new();
-    };
-    glossary_text_from_body(&body)
+    let body = resp.text().await.map_err(|e| e.to_string())?;
+    Ok(glossary_text_from_body(&body))
 }
 
 pub fn glossary_text_from_body(body: &str) -> String {
@@ -598,7 +669,9 @@ pub async fn transcribe_wav(
 ) -> Result<Transcript, String> {
     let started = std::time::Instant::now();
     let glossary = if settings.kora_glossary_enabled {
-        fetch_kora_glossary(&settings.kora_server_url).await
+        fetch_kora_glossary(&settings.kora_server_url)
+            .await
+            .unwrap_or_default()
     } else {
         String::new()
     };
@@ -634,6 +707,9 @@ pub async fn transcribe_wav(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
+    if text.trim().is_empty() {
+        return Err(format_empty_transcript(&settings.locale));
+    }
     let latency_ms = value
         .get("latency_ms")
         .and_then(Value::as_u64)
@@ -865,6 +941,23 @@ mod tests {
         assert_eq!(
             format_transcribe_http_error(429, "slow down", "en"),
             "Voice engine busy (429)"
+        );
+        assert_eq!(
+            format_transcribe_http_error(503, "loading", "en"),
+            "Voice engine is still loading, please retry"
+        );
+        assert_eq!(
+            format_transcribe_http_error(500, "boom", "zh-CN"),
+            "语音引擎内部错误，请查看引擎日志"
+        );
+        assert_eq!(format_empty_transcript("en"), "No speech detected");
+        assert_eq!(
+            format_paste_fallback("zh-CN"),
+            "已复制到剪贴板，请按 Ctrl+V 粘贴"
+        );
+        assert_eq!(
+            history_model_label(r"D:\hf_cache\exported\exp07_dpo_grpo\ct2_int8_fp16"),
+            "exp07_dpo_grpo"
         );
         assert_eq!(waking_engine_message("zh-CN"), "正在唤醒本机 RTX 4060 语音引擎…");
         assert_eq!(waking_engine_message("en"), "Waking local voice engine…");

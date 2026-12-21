@@ -1,6 +1,13 @@
 import { AlertCircle, Check, AudioLines } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
-import { cancelDictation, getDictationState, getSettings, onLevel, onState } from "../api/tauri";
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  cancelDictation,
+  getDictationState,
+  getSettings,
+  onLevel,
+  onLocale,
+  onState,
+} from "../api/tauri";
 import { normalizeLocale, t, type Locale } from "../i18n";
 import { formatElapsed, formatEngineError, padBars, truncate } from "../lib/format";
 import { IDLE_SNAPSHOT, WAVEFORM_BAR_COUNT, type StateSnapshot } from "../types";
@@ -9,12 +16,15 @@ export function FloatingPill() {
   const [locale, setLocale] = useState<Locale>("zh-CN");
   const [snap, setSnap] = useState<StateSnapshot>(IDLE_SNAPSHOT);
   const [bars, setBars] = useState<number[]>(() => padBars([]));
+  const [tick, setTick] = useState(0);
+  const originRef = useRef<number | null>(null);
 
   useEffect(() => {
     const pending: Array<Promise<() => void>> = [];
     void getSettings().then((settings) => setLocale(normalizeLocale(settings.locale)));
     void getDictationState().then(setSnap);
     pending.push(onState(setSnap));
+    pending.push(onLocale((value) => setLocale(normalizeLocale(value))));
     pending.push(
       onLevel((payload) => {
         setBars(padBars(payload.bars));
@@ -27,6 +37,24 @@ export function FloatingPill() {
     };
   }, []);
 
+  useEffect(() => {
+    if (snap.state !== "recording") {
+      originRef.current = null;
+      return undefined;
+    }
+    if (originRef.current === null) {
+      originRef.current = Date.now() - snap.elapsed_ms;
+    }
+    const id = window.setInterval(() => setTick((value) => value + 1), 250);
+    return () => window.clearInterval(id);
+  }, [snap.state, snap.elapsed_ms]);
+
+  const elapsedMs =
+    snap.state === "recording" && originRef.current !== null
+      ? Math.max(snap.elapsed_ms, Date.now() - originRef.current)
+      : snap.elapsed_ms;
+  void tick;
+
   const label = useMemo(() => {
     if (snap.state === "transcribing") {
       const waking = snap.text.trim();
@@ -35,6 +63,9 @@ export function FloatingPill() {
     if (snap.state === "done") {
       if (snap.pasted) {
         return t(locale, "pasted");
+      }
+      if (snap.error) {
+        return truncate(snap.error, 28);
       }
       return truncate(snap.text || t(locale, "done"), 28);
     }
@@ -63,7 +94,7 @@ export function FloatingPill() {
             ))}
           </div>
           <span className="mr-1 font-mono text-[11px] tabular-nums text-white/80">
-            {formatElapsed(snap.elapsed_ms)}
+            {formatElapsed(elapsedMs)}
           </span>
           <button
             type="button"

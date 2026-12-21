@@ -14,13 +14,17 @@ use serde::Serialize;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
-    AppHandle, Emitter, LogicalPosition, Manager, RunEvent, State, Window, WindowEvent,
+    AppHandle, Emitter, LogicalPosition, Manager, RunEvent, State, Window, WindowEvent, Wry,
 };
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 use crate::config::{AppSettings, HistoryItem, Paths};
 
 const ENGINE_EVENT: &str = "whisperflow://engine";
+const LOCALE_EVENT: &str = "whisperflow://locale";
+const STATE_EVENT: &str = "whisperflow://state";
+
+struct EngineStartGate(tokio::sync::Mutex<()>);
 
 pub struct AppState {
     paths: Paths,
@@ -32,6 +36,8 @@ pub struct AppState {
     hide_gen: AtomicU64,
     transcribe_gen: AtomicU64,
     pending_stop: AtomicBool,
+    from_ui: AtomicBool,
+    duration_capped: AtomicBool,
     started_at: Mutex<Option<Instant>>,
 }
 
@@ -64,6 +70,8 @@ impl AppState {
             hide_gen: AtomicU64::new(0),
             transcribe_gen: AtomicU64::new(0),
             pending_stop: AtomicBool::new(false),
+            from_ui: AtomicBool::new(false),
+            duration_capped: AtomicBool::new(false),
             started_at: Mutex::new(None),
         }
     }
@@ -121,52 +129,74 @@ fn emit_engine_status(app: &AppHandle) {
     let _ = app.emit(ENGINE_EVENT, status);
 }
 
+fn should_surface_session_event(current: u64, session: u64) -> bool {
+    current == session
+}
+
+fn session_is_current(app: &AppHandle, session: u64) -> bool {
+    should_surface_session_event(
+        app.state::<AppState>()
+            .transcribe_gen
+            .load(Ordering::SeqCst),
+        session,
+    )
+}
+
 async fn ensure_managed_engine_ready(
     app: &AppHandle,
     settings: &AppSettings,
     poll_every: Duration,
     timeout: Duration,
     session: Option<u64>,
-) -> bool {
+) -> Result<bool, String> {
+    let gate = app.state::<EngineStartGate>();
+    let _gate = gate.0.lock().await;
+
     let url = settings.asr_url();
     if engine::check_asr_health(&url).await.ok {
         emit_engine_status(app);
-        return true;
+        return Ok(true);
     }
     if settings.asr_mode != "managed" {
-        return false;
+        return Err(engine::format_transcribe_connect_error(
+            &settings.locale,
+            &url,
+        ));
     }
     if session.is_some_and(|id| !session_is_current(app, id)) {
-        return false;
+        return Ok(false);
     }
     let running = {
         let state = app.state::<AppState>();
-        let running = lock(&state.engine).status(&settings.asr_mode).running;
-        running
+        let mut engine = lock(&state.engine);
+        engine.status(&settings.asr_mode).running
     };
     if !running {
-        let started = {
-            let state = app.state::<AppState>();
-            let started = lock(&state.engine).start(settings);
-            started
-        };
+        let handle = app.clone();
+        let settings_clone = settings.clone();
+        let started = tauri::async_runtime::spawn_blocking(move || {
+            let state = handle.state::<AppState>();
+            let mut engine = lock(&state.engine);
+            engine.start(&settings_clone)
+        })
+        .await
+        .map_err(|e| format!("engine start join: {e}"))?;
         if let Err(error) = started {
-            eprintln!("whisper-flow engine start failed: {error}");
-            return false;
+            return Err(engine::format_engine_start_error(&error, &settings.locale));
         }
         emit_engine_status(app);
     }
     let deadline = Instant::now() + timeout;
     loop {
         if session.is_some_and(|id| !session_is_current(app, id)) {
-            return false;
+            return Ok(false);
         }
         if engine::check_asr_health(&url).await.ok {
             emit_engine_status(app);
-            return true;
+            return Ok(true);
         }
         if Instant::now() >= deadline {
-            return false;
+            return Err(engine::format_engine_wake_timeout(&settings.locale));
         }
         tokio::time::sleep(poll_every).await;
     }
@@ -182,14 +212,17 @@ async fn auto_start_managed_engine(app: AppHandle) {
     if !engine::should_start_managed_engine(&settings, false) {
         return;
     }
-    let _ = ensure_managed_engine_ready(
+    if let Err(error) = ensure_managed_engine_ready(
         &app,
         &settings,
         Duration::from_millis(500),
         Duration::from_secs(20),
         None,
     )
-    .await;
+    .await
+    {
+        eprintln!("whisper-flow auto-start engine: {error}");
+    }
 }
 
 fn emit_state(
@@ -208,7 +241,7 @@ fn emit_state(
         pasted,
     };
     *lock(&app.state::<AppState>().snapshot) = snap.clone();
-    let _ = app.emit("whisperflow://state", snap);
+    let _ = app.emit(STATE_EVENT, snap);
 }
 
 fn show_main(app: &AppHandle) {
@@ -254,7 +287,43 @@ fn schedule_hide(app: &AppHandle, delay_ms: u64) {
     });
 }
 
-fn start_recording(app: &AppHandle) {
+fn start_elapsed_ticker(app: &AppHandle, session: u64) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(250));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            if !session_is_current(&app, session) {
+                return;
+            }
+            let snap = live_snapshot(&app.state::<AppState>());
+            if snap.state != "recording" {
+                return;
+            }
+            let _ = app.emit(STATE_EVENT, snap);
+        }
+    });
+}
+
+fn start_max_duration_watch(app: &AppHandle, session: u64) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(audio::MAX_RECORD_SECS)).await;
+        if !session_is_current(&app, session) {
+            return;
+        }
+        if lock(&app.state::<AppState>().snapshot).state != "recording" {
+            return;
+        }
+        app.state::<AppState>()
+            .duration_capped
+            .store(true, Ordering::SeqCst);
+        stop_and_transcribe(&app);
+    });
+}
+
+fn start_recording(app: &AppHandle, from_ui: bool) {
     let state = app.state::<AppState>();
     {
         let mut snap = lock(&state.snapshot);
@@ -270,22 +339,30 @@ fn start_recording(app: &AppHandle) {
         };
     }
     state.pending_stop.store(false, Ordering::SeqCst);
+    state.from_ui.store(from_ui, Ordering::SeqCst);
+    state.duration_capped.store(false, Ordering::SeqCst);
     state.hide_gen.fetch_add(1, Ordering::SeqCst);
     *lock(&state.started_at) = Some(Instant::now());
-    let session = state.transcribe_gen.load(Ordering::SeqCst);
+    let session = state.transcribe_gen.fetch_add(1, Ordering::SeqCst) + 1;
     position_and_show_pill(app);
-    let _ = app.emit("whisperflow://state", lock(&state.snapshot).clone());
+    let _ = app.emit(STATE_EVENT, lock(&state.snapshot).clone());
+    start_elapsed_ticker(app, session);
+    start_max_duration_watch(app, session);
 
     let app_thread = app.clone();
     if let Err(error) = std::thread::Builder::new()
         .name("whisper-flow-start-mic".into())
         .spawn(move || open_microphone(app_thread, session))
     {
+        let locale = lock(&app.state::<AppState>().settings).locale.clone();
         emit_state(
             app,
             "error",
             "",
-            Some(format!("audio thread: {error}")),
+            Some(audio::format_audio_user_error(
+                &format!("audio thread: {error}"),
+                &locale,
+            )),
             0,
             false,
         );
@@ -295,12 +372,36 @@ fn start_recording(app: &AppHandle) {
 
 fn open_microphone(app: AppHandle, session: u64) {
     let app_cb = app.clone();
-    match audio::AudioRecorder::start(move |level, bars| {
-        let _ = app_cb.emit("whisperflow://level", LevelPayload { level, bars });
-    }) {
+    let app_err = app.clone();
+    match audio::AudioRecorder::start(
+        move |level, bars| {
+            let _ = app_cb.emit("whisperflow://level", LevelPayload { level, bars });
+        },
+        move |error| {
+            if !session_is_current(&app_err, session) {
+                return;
+            }
+            if lock(&app_err.state::<AppState>().snapshot).state != "recording" {
+                return;
+            }
+            app_err
+                .state::<AppState>()
+                .transcribe_gen
+                .fetch_add(1, Ordering::SeqCst);
+            let _ = lock(&app_err.state::<AppState>().recorder).take();
+            let locale = lock(&app_err.state::<AppState>().settings).locale.clone();
+            let message = audio::format_audio_user_error(&error, &locale);
+            position_and_show_pill(&app_err);
+            emit_state(&app_err, "error", "", Some(message), 0, false);
+            schedule_hide(&app_err, 2800);
+        },
+    ) {
         Ok(recorder) => {
             let state = app.state::<AppState>();
-            if state.transcribe_gen.load(Ordering::SeqCst) != session {
+            if !should_surface_session_event(
+                state.transcribe_gen.load(Ordering::SeqCst),
+                session,
+            ) {
                 drop(recorder);
                 return;
             }
@@ -316,8 +417,19 @@ fn open_microphone(app: AppHandle, session: u64) {
             }
         }
         Err(error) => {
+            if !session_is_current(&app, session) {
+                return;
+            }
+            let locale = lock(&app.state::<AppState>().settings).locale.clone();
             position_and_show_pill(&app);
-            emit_state(&app, "error", "", Some(error), 0, false);
+            emit_state(
+                &app,
+                "error",
+                "",
+                Some(audio::format_audio_user_error(&error, &locale)),
+                0,
+                false,
+            );
             schedule_hide(&app, 2800);
         }
     }
@@ -341,7 +453,17 @@ fn finish_recorder(app: &AppHandle, recorder: audio::AudioRecorder, session: u64
     let elapsed = lock(&app.state::<AppState>().started_at)
         .map(|t0| millis(t0.elapsed()))
         .unwrap_or(0);
-    emit_state(app, "transcribing", "", None, elapsed, false);
+    let locale = lock(&app.state::<AppState>().settings).locale.clone();
+    let capped = app
+        .state::<AppState>()
+        .duration_capped
+        .swap(false, Ordering::SeqCst);
+    let transcribe_text = if capped {
+        audio::format_max_duration_notice(&locale)
+    } else {
+        String::new()
+    };
+    emit_state(app, "transcribing", &transcribe_text, None, elapsed, false);
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let encoded = tauri::async_runtime::spawn_blocking(move || recorder.stop_and_encode_wav())
@@ -351,15 +473,27 @@ fn finish_recorder(app: &AppHandle, recorder: audio::AudioRecorder, session: u64
                 complete_transcription(app, wav, duration_ms.max(elapsed), session).await;
             }
             Ok(Err(error)) => {
-                emit_state(&app, "error", "", Some(error), elapsed, false);
-                schedule_hide(&app, 2800);
-            }
-            Err(error) => {
+                let locale = lock(&app.state::<AppState>().settings).locale.clone();
                 emit_state(
                     &app,
                     "error",
                     "",
-                    Some(format!("encode join: {error}")),
+                    Some(error.to_user_message(&locale)),
+                    elapsed,
+                    false,
+                );
+                schedule_hide(&app, 2800);
+            }
+            Err(error) => {
+                let locale = lock(&app.state::<AppState>().settings).locale.clone();
+                emit_state(
+                    &app,
+                    "error",
+                    "",
+                    Some(audio::format_audio_user_error(
+                        &format!("encode join: {error}"),
+                        &locale,
+                    )),
                     elapsed,
                     false,
                 );
@@ -369,12 +503,12 @@ fn finish_recorder(app: &AppHandle, recorder: audio::AudioRecorder, session: u64
     });
 }
 
-fn toggle_recording(app: &AppHandle) {
+fn toggle_recording(app: &AppHandle, from_ui: bool) {
     let phase = lock(&app.state::<AppState>().snapshot).state.clone();
     if phase == "recording" {
         stop_and_transcribe(app);
     } else if phase != "transcribing" {
-        start_recording(app);
+        start_recording(app, from_ui);
     }
 }
 
@@ -389,13 +523,6 @@ fn cancel_recording(app: &AppHandle) {
     if let Some(pill) = app.get_webview_window("pill") {
         let _ = pill.hide();
     }
-}
-
-fn session_is_current(app: &AppHandle, session: u64) -> bool {
-    app.state::<AppState>()
-        .transcribe_gen
-        .load(Ordering::SeqCst)
-        == session
 }
 
 async fn complete_transcription(app: AppHandle, wav: Vec<u8>, duration_ms: u64, session: u64) {
@@ -417,14 +544,23 @@ async fn complete_transcription(app: AppHandle, wav: Vec<u8>, duration_ms: u64, 
                 duration_ms,
                 false,
             );
-            let _ = ensure_managed_engine_ready(
+            match ensure_managed_engine_ready(
                 &app,
                 &settings,
                 Duration::from_millis(400),
                 Duration::from_secs(18),
                 Some(session),
             )
-            .await;
+            .await
+            {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(error) => {
+                    emit_state(&app, "error", "", Some(error), duration_ms, false);
+                    schedule_hide(&app, 2800);
+                    return;
+                }
+            }
             if !session_is_current(&app, session) {
                 return;
             }
@@ -436,27 +572,36 @@ async fn complete_transcription(app: AppHandle, wav: Vec<u8>, duration_ms: u64, 
                 return;
             }
             let mut pasted = false;
+            let mut paste_notice = None;
             if settings.auto_paste && !result.text.is_empty() {
+                let from_ui = app.state::<AppState>().from_ui.load(Ordering::SeqCst);
                 let restore = settings.restore_clipboard;
+                let restore_ms = settings.clipboard_restore_ms.clamp(50, 2_000);
                 let text = result.text.clone();
                 match tauri::async_runtime::spawn_blocking(move || {
-                    paste::paste_text_at_cursor(&text, restore)
+                    paste::paste_text_at_cursor(
+                        &text,
+                        paste::PasteOptions {
+                            restore_clipboard: restore,
+                            restore_delay: Duration::from_millis(restore_ms),
+                            simulate_keys: !from_ui,
+                        },
+                    )
                 })
                 .await
                 {
-                    Ok(Ok(())) => pasted = true,
-                    Ok(Err(error)) => eprintln!("whisper-flow paste failed: {error}"),
-                    Err(error) => eprintln!("whisper-flow paste join failed: {error}"),
+                    Ok(Ok(paste::PasteOutcome::Pasted)) => pasted = true,
+                    Ok(Ok(paste::PasteOutcome::CopiedFallback))
+                    | Ok(Err(_))
+                    | Err(_) => {
+                        paste_notice = Some(engine::format_paste_fallback(&settings.locale));
+                    }
                 }
             }
             if !session_is_current(&app, session) {
                 return;
             }
-            let model = Path::new(&settings.model_path)
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| settings.model_path.clone());
+            let model = engine::history_model_label(&settings.model_path);
             let item = HistoryItem::new(
                 result.text.clone(),
                 duration_ms,
@@ -471,7 +616,14 @@ async fn complete_transcription(app: AppHandle, wav: Vec<u8>, duration_ms: u64, 
                 let _ = config::save_history(&state.paths, &history);
             }
             let _ = app.emit("whisperflow://history-updated", ());
-            emit_state(&app, "done", &result.text, None, duration_ms, pasted);
+            emit_state(
+                &app,
+                "done",
+                &result.text,
+                paste_notice,
+                duration_ms,
+                pasted,
+            );
             schedule_hide(&app, 1800);
         }
         Err(error) => {
@@ -485,19 +637,40 @@ async fn complete_transcription(app: AppHandle, wav: Vec<u8>, duration_ms: u64, 
 }
 
 fn toggle_engine(app: &AppHandle) {
-    let state = app.state::<AppState>();
-    let settings = lock(&state.settings).clone();
-    let running = lock(&state.engine).status(&settings.asr_mode).running;
-    if running {
-        let child = lock(&state.engine).take_child();
-        if let Some(child) = child {
-            engine::shutdown_child(child);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let handle = app.clone();
+        let result = tauri::async_runtime::spawn_blocking(move || {
+            let state = handle.state::<AppState>();
+            let settings = lock(&state.settings).clone();
+            let running = lock(&state.engine).status(&settings.asr_mode).running;
+            if running {
+                let child = lock(&state.engine).take_child();
+                if let Some(child) = child {
+                    engine::shutdown_child(child);
+                }
+                let mut engine = lock(&state.engine);
+                Ok(engine.status(&settings.asr_mode))
+            } else {
+                let mut engine = lock(&state.engine);
+                engine.start(&settings)
+            }
+        })
+        .await;
+        match result {
+            Ok(Ok(status)) => {
+                let _ = app.emit(ENGINE_EVENT, status);
+            }
+            Ok(Err(error)) => {
+                eprintln!("whisper-flow engine start failed: {error}");
+                emit_engine_status(&app);
+            }
+            Err(error) => {
+                eprintln!("whisper-flow engine toggle join failed: {error}");
+                emit_engine_status(&app);
+            }
         }
-    } else if let Err(error) = lock(&state.engine).start(&settings) {
-        eprintln!("whisper-flow engine start failed: {error}");
-        return;
-    }
-    emit_engine_status(app);
+    });
 }
 
 fn register_hotkey(app: &AppHandle, hotkey: &str) -> Result<(), String> {
@@ -511,9 +684,9 @@ fn register_hotkey(app: &AppHandle, hotkey: &str) -> Result<(), String> {
         match event.state {
             ShortcutState::Pressed => {
                 if mode == "push_to_talk" {
-                    start_recording(app);
+                    start_recording(app, false);
                 } else {
-                    toggle_recording(app);
+                    toggle_recording(app, false);
                 }
             }
             ShortcutState::Released => {
@@ -526,17 +699,48 @@ fn register_hotkey(app: &AppHandle, hotkey: &str) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
-fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
-    let dictation = MenuItem::with_id(app, "dictation", "Start / Stop Dictation", true, None::<&str>)?;
-    let dashboard = MenuItem::with_id(app, "dashboard", "Open Dashboard", true, None::<&str>)?;
-    let engine_item =
-        MenuItem::with_id(app, "engine", "Start / Stop Voice Engine", true, None::<&str>)?;
+fn tray_copy(locale: &str) -> [&'static str; 4] {
+    if engine::is_english_locale(locale) {
+        [
+            "Start / Stop Dictation",
+            "Open Dashboard",
+            "Start / Stop Voice Engine",
+            "Quit WhisperFlow",
+        ]
+    } else {
+        [
+            "开始/停止听写",
+            "打开控制面板",
+            "启动/停止语音引擎",
+            "退出 WhisperFlow",
+        ]
+    }
+}
+
+fn build_tray_menu(app: &AppHandle, locale: &str) -> tauri::Result<Menu<Wry>> {
+    let [dictation, dashboard, engine_item, quit] = tray_copy(locale);
+    let dictation = MenuItem::with_id(app, "dictation", dictation, true, None::<&str>)?;
+    let dashboard = MenuItem::with_id(app, "dashboard", dashboard, true, None::<&str>)?;
+    let engine_item = MenuItem::with_id(app, "engine", engine_item, true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit WhisperFlow", true, None::<&str>)?;
-    let menu = Menu::with_items(
+    let quit = MenuItem::with_id(app, "quit", quit, true, None::<&str>)?;
+    Menu::with_items(
         app,
         &[&dictation, &dashboard, &engine_item, &separator, &quit],
-    )?;
+    )
+}
+
+fn apply_tray_locale(app: &AppHandle, locale: &str) {
+    if let Ok(menu) = build_tray_menu(app, locale) {
+        if let Some(tray) = app.tray_by_id("main") {
+            let _ = tray.set_menu(Some(menu));
+        }
+    }
+}
+
+fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    let locale = lock(&app.state::<AppState>().settings).locale.clone();
+    let menu = build_tray_menu(app.handle(), &locale)?;
     let icon = app
         .default_window_icon()
         .cloned()
@@ -547,7 +751,7 @@ fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .tooltip("WhisperFlow")
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
-            "dictation" => toggle_recording(app),
+            "dictation" => toggle_recording(app, false),
             "dashboard" => show_main(app),
             "engine" => toggle_engine(app),
             "quit" => app.exit(0),
@@ -588,6 +792,10 @@ fn update_settings(
     }
     settings.save(&state.paths)?;
     *lock(&state.settings) = settings.clone();
+    if settings.locale != previous.locale {
+        apply_tray_locale(&app, &settings.locale);
+        let _ = app.emit(LOCALE_EVENT, settings.locale.clone());
+    }
     Ok(settings)
 }
 
@@ -663,7 +871,7 @@ fn get_dictation_state(state: State<AppState>) -> StateSnapshot {
 
 #[tauri::command]
 fn toggle_dictation(app: AppHandle) -> StateSnapshot {
-    toggle_recording(&app);
+    toggle_recording(&app, true);
     live_snapshot(&app.state::<AppState>())
 }
 
@@ -685,25 +893,45 @@ fn get_voice_engine_status(state: State<AppState>) -> engine::EngineStatus {
 }
 
 #[tauri::command]
-fn start_voice_engine(app: AppHandle, state: State<AppState>) -> Result<engine::EngineStatus, String> {
-    let settings = lock(&state.settings).clone();
-    let previous = lock(&state.engine).take_child();
-    if let Some(child) = previous {
-        engine::shutdown_child(child);
+async fn start_voice_engine(app: AppHandle) -> Result<engine::EngineStatus, String> {
+    let handle = app.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let state = handle.state::<AppState>();
+        let settings = lock(&state.settings).clone();
+        let previous = lock(&state.engine).take_child();
+        if let Some(child) = previous {
+            engine::shutdown_child(child);
+        }
+        let mut engine = lock(&state.engine);
+        engine.start(&settings)
+    })
+    .await
+    .map_err(|e| format!("engine start join: {e}"))?;
+    match result {
+        Ok(status) => {
+            let _ = app.emit(ENGINE_EVENT, status.clone());
+            Ok(status)
+        }
+        Err(error) => {
+            let locale = lock(&app.state::<AppState>().settings).locale.clone();
+            Err(engine::format_engine_start_error(&error, &locale))
+        }
     }
-    let status = lock(&state.engine).start(&settings)?;
-    let _ = app.emit(ENGINE_EVENT, status.clone());
-    Ok(status)
 }
 
 #[tauri::command]
-fn stop_voice_engine(app: AppHandle, state: State<AppState>) -> engine::EngineStatus {
-    let mode = lock(&state.settings).asr_mode.clone();
-    let child = lock(&state.engine).take_child();
-    if let Some(child) = child {
-        engine::shutdown_child(child);
-    }
-    let status = lock(&state.engine).status(&mode);
+async fn stop_voice_engine(app: AppHandle) -> engine::EngineStatus {
+    let handle = app.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let state = handle.state::<AppState>();
+        let child = lock(&state.engine).take_child();
+        if let Some(child) = child {
+            engine::shutdown_child(child);
+        }
+    })
+    .await;
+    let mode = lock(&app.state::<AppState>().settings).asr_mode.clone();
+    let status = lock(&app.state::<AppState>().engine).status(&mode);
     let _ = app.emit(ENGINE_EVENT, status.clone());
     status
 }
@@ -716,8 +944,18 @@ async fn check_asr_health(app: AppHandle) -> Result<engine::HealthStatus, String
 
 #[tauri::command]
 async fn check_kora_glossary(app: AppHandle) -> Result<String, String> {
-    let url = lock(&app.state::<AppState>().settings).kora_server_url.clone();
-    Ok(engine::fetch_kora_glossary(&url).await)
+    let (url, locale) = {
+        let state = app.state::<AppState>();
+        let settings = lock(&state.settings);
+        (
+            settings.kora_server_url.clone(),
+            settings.locale.clone(),
+        )
+    };
+    match engine::fetch_kora_glossary(&url).await {
+        Ok(text) => Ok(text),
+        Err(_) => Err(engine::format_kora_offline(&locale)),
+    }
 }
 
 #[tauri::command]
@@ -742,8 +980,12 @@ fn intercept_main_close(window: &Window, event: &WindowEvent) {
 
 pub fn run() {
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            show_main(app);
+        }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(AppState::load())
+        .manage(EngineStartGate(tokio::sync::Mutex::new(())))
         .setup(|app| {
             setup_tray(app)?;
             let hotkey = lock(&app.state::<AppState>().settings).hotkey.clone();
@@ -792,4 +1034,28 @@ pub fn run() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_session_does_not_surface_stale_mic_error() {
+        assert!(should_surface_session_event(3, 3));
+        assert!(!should_surface_session_event(4, 3));
+        assert!(!should_surface_session_event(1, 0));
+    }
+
+    #[test]
+    fn history_model_strips_ct2_export_dirname() {
+        assert_eq!(
+            engine::history_model_label(r"D:\hf_cache\exported\v2_4way\exp07_dpo_grpo\ct2_int8_fp16"),
+            "exp07_dpo_grpo"
+        );
+        assert_eq!(
+            engine::history_model_label(r"\\?\D:\models\soup_dpo50_grpo50\ct2_int8_fp16"),
+            "soup_dpo50_grpo50"
+        );
+    }
 }

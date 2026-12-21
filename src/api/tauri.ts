@@ -19,6 +19,7 @@ export const EVENT_STATE = "whisperflow://state";
 export const EVENT_LEVEL = "whisperflow://level";
 export const EVENT_HISTORY = "whisperflow://history-updated";
 export const EVENT_ENGINE = "whisperflow://engine";
+export const EVENT_LOCALE = "whisperflow://locale";
 
 async function invokeSafe<T>(
   cmd: string,
@@ -99,7 +100,7 @@ export async function checkAsrHealth(): Promise<HealthStatus> {
 }
 
 export async function checkKoraGlossary(): Promise<string> {
-  return invokeSafe("check_kora_glossary", undefined, "");
+  return invoke("check_kora_glossary");
 }
 
 export async function pickFolder(): Promise<string | null> {
@@ -145,4 +146,8 @@ export function onHistoryUpdated(handler: () => void): Promise<UnlistenFn> {
 
 export function onEngine(handler: () => void): Promise<UnlistenFn> {
   return subscribe(EVENT_ENGINE, () => handler());
+}
+
+export function onLocale(handler: (locale: string) => void): Promise<UnlistenFn> {
+  return subscribe(EVENT_LOCALE, handler);
 }
