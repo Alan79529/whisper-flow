@@ -18,6 +18,13 @@ export interface AppSettings {
   kora_server_url: string;
   custom_prompt: string;
   auto_start_engine: boolean;
+  language: string;
+  glossary_postprocess: boolean;
+  feedback_hotwords_enabled: boolean;
+  app_aware_context: boolean;
+  hub_repo_id: string;
+  preferred_mirror: string;
+  retain_feedback_audio: boolean;
 }
 
 /** Mirrors `src-tauri/src/config.rs` `HistoryItem`. */
@@ -31,6 +38,7 @@ export interface HistoryItem {
   model: string;
   pasted: boolean;
   feedback_sent: boolean;
+  audio_file?: string | null;
 }
 
 /** Mirrors `src-tauri/src/lib.rs` `StateSnapshot`. */
@@ -48,14 +56,76 @@ export interface LevelPayload {
   bars: number[];
 }
 
-/** Mirrors `src-tauri/src/engine.rs` `DiscoveredModel`. */
+/** Mirrors `src-tauri/src/models.rs` `GpuInfo`. */
+export interface GpuInfo {
+  available: boolean;
+  name: string | null;
+  vram_mb: number | null;
+  recommended_model_id: string;
+}
+
+/** Mirrors `src-tauri/src/models.rs` `HubFileSpec`. */
+export interface HubFileSpec {
+  name: string;
+  size_bytes: number;
+  sha256: string;
+}
+
+/** Mirrors `src-tauri/src/models.rs` `HubModelCard`. */
+export interface HubModelCard {
+  id: string;
+  display_name: string;
+  tier: string;
+  base_model: string;
+  decoder_layers: number;
+  quantization: string;
+  path_in_repo: string;
+  min_vram_gb: number;
+  recommended_vram_gb: number;
+  size_mb: number | null;
+  notes: string;
+  files: HubFileSpec[];
+  installed: boolean;
+  local_path: string | null;
+  recommended: boolean;
+  active: boolean;
+}
+
+/** Mirrors `src-tauri/src/models.rs` `ModelHubSnapshot`. */
+export interface ModelHubSnapshot {
+  repo_id: string;
+  updated_at: string;
+  default_model: string;
+  mirrors: string[];
+  models: HubModelCard[];
+  gpu: GpuInfo;
+  offline_fallback: boolean;
+}
+
+/** Mirrors `src-tauri/src/models.rs` `DownloadProgress`. */
+export interface DownloadProgress {
+  model_id: string;
+  file_name: string;
+  file_index: number;
+  file_count: number;
+  downloaded_bytes: number;
+  total_bytes: number;
+  percent: number;
+  mirror: string;
+  stage: string;
+  message: string | null;
+}
+
+/** Mirrors `src-tauri/src/models.rs` `DiscoveredModel`. */
 export interface DiscoveredModel {
   path: string;
   name: string;
+  tier: string;
+  size_mb: number;
   recommended: boolean;
 }
 
-/** Mirrors `src-tauri/src/engine.rs` `DiscoverResult`. */
+/** Mirrors `src-tauri/src/models.rs` `DiscoverResult`. */
 export interface DiscoverResult {
   models: DiscoveredModel[];
   repo_path: string;
@@ -66,22 +136,34 @@ export interface DiscoverResult {
 export interface HealthStatus {
   ok: boolean;
   status: number;
+  model: string | null;
+  model_path: string | null;
+  device: string | null;
+  compute_type: string | null;
+  vram_mb: number | null;
+  cold_start_sec: number | null;
+  speaker_encoder: string | null;
   error: string | null;
 }
 
 /** Mirrors `src-tauri/src/engine.rs` `EngineStatus`. */
 export interface EngineStatus {
   running: boolean;
+  managed_by_self: boolean;
+  shared_instance: boolean;
   pid: number | null;
   model_path: string | null;
   logs: string[];
   asr_mode: string;
 }
 
-export const APP_VERSION = "0.1.2";
+export type Banner = { kind: "error" | "info"; text: string };
 
-export const DEFAULT_REPO_PATH =
-  "D:\\VscodeProject\\Python\\Project\\whisper-cs-asr";
+export const APP_VERSION = "0.2.0";
+
+export const DEFAULT_REPO_PATH = "D:\\workspace\\oss\\whisper-cs-asr";
+
+export const DEFAULT_HUB_REPO_ID = "xiaoli1234/whisper-cs-asr";
 
 export const DEFAULT_SETTINGS: AppSettings = {
   locale: "zh-CN",
@@ -102,6 +184,13 @@ export const DEFAULT_SETTINGS: AppSettings = {
   kora_server_url: "http://127.0.0.1:7788",
   custom_prompt: "",
   auto_start_engine: true,
+  language: "zh",
+  glossary_postprocess: true,
+  feedback_hotwords_enabled: true,
+  app_aware_context: true,
+  hub_repo_id: DEFAULT_HUB_REPO_ID,
+  preferred_mirror: "auto",
+  retain_feedback_audio: true,
 };
 
 export const IDLE_SNAPSHOT: StateSnapshot = {
@@ -112,6 +201,23 @@ export const IDLE_SNAPSHOT: StateSnapshot = {
   pasted: false,
 };
 
+export const EMPTY_GPU: GpuInfo = {
+  available: false,
+  name: null,
+  vram_mb: null,
+  recommended_model_id: "v5-turbo-fast",
+};
+
+export const EMPTY_HUB: ModelHubSnapshot = {
+  repo_id: DEFAULT_HUB_REPO_ID,
+  updated_at: "",
+  default_model: "v6-large-v3-pro",
+  mirrors: ["https://huggingface.co", "https://hf-mirror.com"],
+  models: [],
+  gpu: EMPTY_GPU,
+  offline_fallback: false,
+};
+
 export const EMPTY_DISCOVER: DiscoverResult = {
   models: [],
   repo_path: DEFAULT_REPO_PATH,
@@ -120,6 +226,8 @@ export const EMPTY_DISCOVER: DiscoverResult = {
 
 export const IDLE_ENGINE: EngineStatus = {
   running: false,
+  managed_by_self: false,
+  shared_instance: false,
   pid: null,
   model_path: null,
   logs: [],
@@ -129,6 +237,13 @@ export const IDLE_ENGINE: EngineStatus = {
 export const DOWN_HEALTH: HealthStatus = {
   ok: false,
   status: 0,
+  model: null,
+  model_path: null,
+  device: null,
+  compute_type: null,
+  vram_mb: null,
+  cold_start_sec: null,
+  speaker_encoder: null,
   error: null,
 };
 

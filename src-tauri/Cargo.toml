@@ -1,6 +1,6 @@
 [package]
 name = "whisper-flow"
-version = "0.1.2"
+version = "0.2.0"
 description = "WhisperFlow desktop dictation"
 edition = "2021"
 
@@ -28,3 +28,5 @@ enigo = "0.2"
 rfd = "0.15"
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
+sha2 = "0.10"
+active-win-pos-rs = "0.11"

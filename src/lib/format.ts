@@ -18,6 +18,41 @@ export function formatLatency(ms: number): string {
   return `${ms} ms`;
 }
 
+export function formatVram(vramMb: number | null | undefined): string {
+  if (vramMb == null || Number.isNaN(vramMb) || vramMb <= 0) {
+    return "—";
+  }
+  if (vramMb >= 1024) {
+    return `${(vramMb / 1024).toFixed(1)} GB`;
+  }
+  return `${Math.round(vramMb)} MB`;
+}
+
+export function formatSizeMb(sizeMb: number | null | undefined): string {
+  if (sizeMb == null || Number.isNaN(sizeMb) || sizeMb <= 0) {
+    return "—";
+  }
+  if (sizeMb >= 1024) {
+    return `${(sizeMb / 1024).toFixed(1)} GB`;
+  }
+  if (sizeMb >= 10) {
+    return `${Math.round(sizeMb)} MB`;
+  }
+  return `${sizeMb.toFixed(1)} MB`;
+}
+
+export function pathsMatch(left: string, right: string): boolean {
+  const normalize = (value: string) =>
+    value
+      .trim()
+      .replace(/^\\\\\?\\/, "")
+      .replace(/\//g, "\\")
+      .replace(/\\+$/, "")
+      .toLowerCase();
+  const a = normalize(left);
+  return a.length > 0 && a === normalize(right);
+}
+
 export function truncate(text: string, max = 42): string {
   const trimmed = text.trim();
   if (trimmed.length <= max) {

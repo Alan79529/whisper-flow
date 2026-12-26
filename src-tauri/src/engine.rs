@@ -8,10 +8,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::{app_data_dir, AppSettings, DEFAULT_REPO_PATH};
+use crate::context::{self, ForegroundContext};
+use crate::models::{self, DiscoverResult};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const LOG_LIMIT: usize = 80;
-const MODEL_WALK_DEPTH: usize = 3;
 const PROXY_ENV_KEYS: &[&str] = &[
     "HTTP_PROXY",
     "HTTPS_PROXY",
@@ -24,24 +25,7 @@ const PROXY_ENV_KEYS: &[&str] = &[
     "no_proxy",
     "ftp_proxy",
 ];
-const MODEL_SEARCH_ROOTS: &[&str] = &[
-    r"D:\hf_cache\exported\v2_4way",
-    r"D:\hf_cache\exported",
-];
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DiscoveredModel {
-    pub path: String,
-    pub name: String,
-    pub recommended: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DiscoverResult {
-    pub models: Vec<DiscoveredModel>,
-    pub repo_path: String,
-    pub recommended_model: Option<String>,
-}
+const EXTRA_MODEL_ROOTS: &[&str] = &[r"D:\hf_cache\exported"];
 
 #[derive(Debug, Clone)]
 pub struct LaunchPlan {
@@ -50,26 +34,59 @@ pub struct LaunchPlan {
     pub current_dir: PathBuf,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct HealthStatus {
     pub ok: bool,
     pub status: u16,
+    pub model: Option<String>,
+    pub model_path: Option<String>,
+    pub device: Option<String>,
+    pub compute_type: Option<String>,
+    pub vram_mb: Option<f64>,
+    pub cold_start_sec: Option<f64>,
+    pub speaker_encoder: Option<String>,
     pub error: Option<String>,
+}
+
+impl HealthStatus {
+    fn down(status: u16, error: Option<String>) -> Self {
+        Self {
+            ok: false,
+            status,
+            model: None,
+            model_path: None,
+            device: None,
+            compute_type: None,
+            vram_mb: None,
+            cold_start_sec: None,
+            speaker_encoder: None,
+            error,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Transcript {
     pub text: String,
     pub latency_ms: u64,
+    pub model: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct EngineStatus {
     pub running: bool,
+    pub managed_by_self: bool,
+    pub shared_instance: bool,
     pub pid: Option<u32>,
     pub model_path: Option<String>,
     pub logs: Vec<String>,
     pub asr_mode: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SwitchOutcome {
+    Switched(HealthStatus),
+    Unsupported,
 }
 
 pub struct ManagedEngine {
@@ -89,11 +106,15 @@ impl Default for ManagedEngine {
 }
 
 impl ManagedEngine {
-    pub fn status(&mut self, asr_mode: &str) -> EngineStatus {
+    pub fn status(&mut self, asr_mode: &str, health_ok: bool) -> EngineStatus {
         self.reap_if_exited();
         let logs = lock(&self.logs).iter().cloned().collect();
+        let managed_by_self = self.child.is_some();
+        let shared_instance = !managed_by_self && health_ok;
         EngineStatus {
-            running: self.child.is_some(),
+            running: managed_by_self || shared_instance,
+            managed_by_self,
+            shared_instance,
             pid: self.child.as_ref().map(Child::id),
             model_path: self.model_path.clone(),
             logs,
@@ -102,10 +123,10 @@ impl ManagedEngine {
     }
 
     pub fn start(&mut self, settings: &AppSettings) -> Result<EngineStatus, String> {
-        self.stop(&settings.asr_mode);
+        self.stop(&settings.asr_mode, false);
         if settings.asr_mode != "managed" {
             self.model_path = Some(settings.model_path.clone());
-            return Ok(self.status(&settings.asr_mode));
+            return Ok(self.status(&settings.asr_mode, false));
         }
         let repo = PathBuf::from(&settings.repo_path);
         if !repo.is_dir() {
@@ -116,18 +137,22 @@ impl ManagedEngine {
         attach_log_pump(&mut child, Arc::clone(&self.logs));
         self.model_path = Some(settings.model_path.clone());
         self.child = Some(child);
-        Ok(self.status(&settings.asr_mode))
+        Ok(self.status(&settings.asr_mode, false))
     }
 
     pub fn take_child(&mut self) -> Option<Child> {
         self.child.take()
     }
 
-    pub fn stop(&mut self, asr_mode: &str) -> EngineStatus {
+    pub fn set_model_path(&mut self, model_path: impl Into<String>) {
+        self.model_path = Some(model_path.into());
+    }
+
+    pub fn stop(&mut self, asr_mode: &str, health_ok: bool) -> EngineStatus {
         if let Some(child) = self.child.take() {
             shutdown_child(child);
         }
-        self.status(asr_mode)
+        self.status(asr_mode, health_ok)
     }
 
     fn reap_if_exited(&mut self) {
@@ -182,47 +207,14 @@ pub fn strip_windows_prefix(path: &str) -> String {
 }
 
 pub fn discover_models() -> DiscoverResult {
-    let mut roots: Vec<PathBuf> = MODEL_SEARCH_ROOTS.iter().map(PathBuf::from).collect();
-    roots.push(app_data_dir().join("models"));
-    discover_models_in(&roots, DEFAULT_REPO_PATH)
-}
-
-pub fn discover_models_in(roots: &[PathBuf], repo_path: &str) -> DiscoverResult {
-    let mut models = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for root in roots {
-        for dir in walk_model_dirs(root, MODEL_WALK_DEPTH) {
-            let path = strip_windows_prefix(&dir.to_string_lossy());
-            if !seen.insert(path.clone()) {
-                continue;
-            }
-            let name = model_dir_display_name(&dir, &path);
-            let recommended = name.to_ascii_lowercase().contains("exp07_dpo_grpo")
-                || path.to_ascii_lowercase().contains("exp07_dpo_grpo");
-            models.push(DiscoveredModel {
-                path,
-                name,
-                recommended,
-            });
-        }
-    }
-    models.sort_by(|a, b| b.recommended.cmp(&a.recommended).then(a.name.cmp(&b.name)));
-    let recommended_model = models
-        .iter()
-        .find(|m| m.recommended)
-        .or_else(|| models.first())
-        .map(|m| m.path.clone());
-    let repo = PathBuf::from(repo_path);
-    let repo_path = if repo.is_dir() {
-        strip_windows_prefix(&repo.to_string_lossy())
-    } else {
-        repo_path.to_string()
-    };
-    DiscoverResult {
-        models,
-        repo_path,
-        recommended_model,
-    }
+    let gpu = models::probe_gpu_info();
+    let extra: Vec<PathBuf> = EXTRA_MODEL_ROOTS.iter().map(PathBuf::from).collect();
+    models::discover_local_models(
+        &app_data_dir().join("models"),
+        &extra,
+        DEFAULT_REPO_PATH,
+        &gpu.recommended_model_id,
+    )
 }
 
 pub fn history_model_label(model_path: &str) -> String {
@@ -362,6 +354,41 @@ pub fn format_paste_fallback(locale: &str) -> String {
     }
 }
 
+pub fn format_switch_error(status: u16, locale: &str) -> String {
+    match status {
+        400 => {
+            if is_english_locale(locale) {
+                "Could not switch models: invalid model path".into()
+            } else {
+                "无法切换模型：模型路径无效".into()
+            }
+        }
+        429 => format_transcribe_busy_error(locale),
+        500 => {
+            if is_english_locale(locale) {
+                "Model switch failed, check engine logs".into()
+            } else {
+                "模型切换失败，请查看引擎日志".into()
+            }
+        }
+        _ => {
+            if is_english_locale(locale) {
+                format!("Model switch failed ({status})")
+            } else {
+                format!("模型切换失败 ({status})")
+            }
+        }
+    }
+}
+
+pub fn format_feedback_error(locale: &str) -> String {
+    if is_english_locale(locale) {
+        "Could not submit correction feedback".into()
+    } else {
+        "纠错回流提交失败，请稍后重试".into()
+    }
+}
+
 pub fn format_transcribe_http_error(status: u16, _body: &str, locale: &str) -> String {
     match status {
         429 => format_transcribe_busy_error(locale),
@@ -390,35 +417,7 @@ pub fn waking_engine_message(locale: &str) -> &'static str {
     if is_english_locale(locale) {
         "Waking local voice engine…"
     } else {
-        "正在唤醒本机 RTX 4060 语音引擎…"
-    }
-}
-
-fn walk_model_dirs(root: &Path, max_depth: usize) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    walk_model_dirs_rec(root, 0, max_depth, &mut found);
-    found
-}
-
-fn walk_model_dirs_rec(dir: &Path, depth: usize, max_depth: usize, found: &mut Vec<PathBuf>) {
-    if depth > max_depth {
-        return;
-    }
-    if dir.join("model.bin").is_file() {
-        found.push(dir.to_path_buf());
-        return;
-    }
-    if depth == max_depth {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            walk_model_dirs_rec(&path, depth + 1, max_depth, found);
-        }
+        "正在唤醒本地语音引擎…"
     }
 }
 
@@ -516,17 +515,6 @@ fn spawn_line_reader<R: std::io::Read + Send + 'static>(reader: R, logs: Arc<Mut
     });
 }
 
-pub fn merge_prompt(glossary: &str, custom_prompt: &str) -> String {
-    let glossary = glossary.trim();
-    let custom = custom_prompt.trim();
-    match (glossary.is_empty(), custom.is_empty()) {
-        (true, true) => String::new(),
-        (true, false) => custom.to_string(),
-        (false, true) => glossary.to_string(),
-        (false, false) => format!("{glossary}\n{custom}"),
-    }
-}
-
 pub fn glossary_terms_from_value(value: &Value) -> Vec<String> {
     match value {
         Value::String(s) => split_terms(s),
@@ -598,36 +586,70 @@ fn transcribe_client() -> Result<reqwest::Client, String> {
     http_client_with_timeout(Duration::from_secs(120))
 }
 
+pub fn parse_health_payload(status: u16, body: &str, network_error: Option<String>) -> HealthStatus {
+    let value = serde_json::from_str::<Value>(body).unwrap_or(Value::Null);
+    let ok = (200..300).contains(&status);
+    HealthStatus {
+        ok,
+        status,
+        model: json_string(&value, "model"),
+        model_path: json_string(&value, "model_path"),
+        device: json_string(&value, "device"),
+        compute_type: json_string(&value, "compute_type"),
+        vram_mb: json_f64(&value, "vram_mb"),
+        cold_start_sec: json_f64(&value, "cold_start_sec"),
+        speaker_encoder: json_string(&value, "speaker_encoder"),
+        error: if ok { None } else { network_error },
+    }
+}
+
+fn json_string(value: &Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn json_f64(value: &Value, key: &str) -> Option<f64> {
+    value.get(key).and_then(|item| {
+        item.as_f64()
+            .or_else(|| item.as_u64().map(|n| n as f64))
+            .or_else(|| item.as_i64().map(|n| n as f64))
+    })
+}
+
 pub async fn check_asr_health(url: &str) -> HealthStatus {
     let client = match http_client_with_timeout(Duration::from_secs(2)) {
         Ok(c) => c,
-        Err(error) => {
-            return HealthStatus {
-                ok: false,
-                status: 0,
-                error: Some(error),
-            };
-        }
+        Err(_) => return HealthStatus::down(0, Some("unreachable".into())),
     };
     let endpoint = format!("{}/health", trim_slash(url));
     match client.get(endpoint).send().await {
         Ok(resp) => {
             let status = resp.status().as_u16();
-            HealthStatus {
-                ok: resp.status().is_success(),
-                status,
-                error: None,
-            }
+            let body = resp.text().await.unwrap_or_default();
+            parse_health_payload(status, &body, None)
         }
-        Err(error) => HealthStatus {
-            ok: false,
-            status: 0,
-            error: Some(error.to_string()),
-        },
+        Err(error) => {
+            let message = error.to_string().to_ascii_lowercase();
+            let label = if error.is_timeout() || message.contains("timed out") {
+                "timeout"
+            } else {
+                "unreachable"
+            };
+            HealthStatus::down(0, Some(label.into()))
+        }
     }
 }
 
 pub async fn fetch_kora_glossary(kora_url: &str) -> Result<String, String> {
+    let terms = fetch_kora_glossary_terms(kora_url).await?;
+    Ok(glossary_text_from_body(&terms.join(", ")))
+}
+
+async fn fetch_kora_glossary_terms(kora_url: &str) -> Result<Vec<String>, String> {
     let client = match reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_millis(800))
@@ -646,45 +668,157 @@ pub async fn fetch_kora_glossary(kora_url: &str) -> Result<String, String> {
         return Err(format!("kora HTTP {}", resp.status().as_u16()));
     }
     let body = resp.text().await.map_err(|e| e.to_string())?;
-    Ok(glossary_text_from_body(&body))
+    Ok(glossary_terms_from_body(&body))
 }
 
 pub fn glossary_text_from_body(body: &str) -> String {
+    glossary_terms_from_body(body).join(", ")
+}
+
+fn glossary_terms_from_body(body: &str) -> Vec<String> {
     let trimmed = body.trim();
     if trimmed.is_empty() {
-        return String::new();
+        return Vec::new();
     }
     if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
-        return glossary_terms_from_value(&value).join(", ");
+        return glossary_terms_from_value(&value);
     }
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        return String::new();
+        return Vec::new();
     }
-    trimmed.to_string()
+    split_terms(trimmed)
+}
+
+pub async fn fetch_feedback_hotwords(asr_url: &str) -> Vec<String> {
+    let Ok(client) = http_client_with_timeout(Duration::from_millis(500)) else {
+        return Vec::new();
+    };
+    let endpoint = format!("{}/v1/feedback/hotwords?limit=50", trim_slash(asr_url));
+    let Ok(resp) = client.get(endpoint).send().await else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(body) = resp.text().await else {
+        return Vec::new();
+    };
+    glossary_terms_from_body(&body)
+}
+
+pub async fn switch_model_in_place(
+    asr_url: &str,
+    model_path: &str,
+    model_name: Option<&str>,
+    locale: &str,
+) -> Result<SwitchOutcome, String> {
+    let client = http_client_with_timeout(Duration::from_secs(60))
+        .map_err(|_| format_transcribe_connect_error(locale, asr_url))?;
+    let endpoint = format!("{}/v1/models/switch", trim_slash(asr_url));
+    let mut payload = serde_json::json!({ "model_path": model_path });
+    if let Some(name) = model_name.map(str::trim).filter(|name| !name.is_empty()) {
+        payload["model_name"] = Value::String(name.to_string());
+    }
+    let resp = match client.post(endpoint).json(&payload).send().await {
+        Ok(resp) => resp,
+        Err(error) => {
+            let message = error.to_string().to_ascii_lowercase();
+            if error.is_timeout() || message.contains("timed out") || message.contains("timeout") {
+                return Err(format_transcribe_timeout_error(locale));
+            }
+            return Err(format_transcribe_connect_error(locale, asr_url));
+        }
+    };
+    let status = resp.status().as_u16();
+    if matches!(status, 404 | 405 | 501) {
+        return Ok(SwitchOutcome::Unsupported);
+    }
+    let body = resp.text().await.unwrap_or_default();
+    if status == 200 {
+        return Ok(SwitchOutcome::Switched(parse_health_payload(200, &body, None)));
+    }
+    Err(format_switch_error(status, locale))
+}
+
+pub async fn sync_kora_asr_url(kora_url: &str, asr_url: &str, locale: &str) -> Result<String, String> {
+    let client = http_client_with_timeout(Duration::from_secs(2))
+        .map_err(|_| format_kora_offline(locale))?;
+    let endpoint = format!("{}/v1/asr/config", trim_slash(kora_url));
+    let normalized = trim_slash(asr_url).to_string();
+    let resp = client
+        .put(endpoint)
+        .json(&serde_json::json!({ "asr_server_url": normalized }))
+        .send()
+        .await
+        .map_err(|_| format_kora_offline(locale))?;
+    if !resp.status().is_success() {
+        return Err(format_kora_offline(locale));
+    }
+    let body = resp.text().await.unwrap_or_default();
+    if let Ok(value) = serde_json::from_str::<Value>(&body) {
+        if let Some(url) = json_string(&value, "asr_server_url") {
+            return Ok(trim_slash(&url).to_string());
+        }
+    }
+    Ok(normalized)
 }
 
 pub async fn transcribe_wav(
     wav_bytes: Vec<u8>,
     settings: &AppSettings,
+    fg: &ForegroundContext,
 ) -> Result<Transcript, String> {
     let started = std::time::Instant::now();
-    let glossary = if settings.kora_glossary_enabled {
-        fetch_kora_glossary(&settings.kora_server_url)
-            .await
-            .unwrap_or_default()
+    let inject = context::should_inject_glossary(settings.app_aware_context, fg.kind);
+    let (prompt, hotwords) = if inject {
+        let kora_terms = if settings.kora_glossary_enabled {
+            fetch_kora_glossary_terms(&settings.kora_server_url)
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let feedback_terms = if settings.feedback_hotwords_enabled {
+            fetch_feedback_hotwords(&settings.asr_url()).await
+        } else {
+            Vec::new()
+        };
+        let budgeted = context::build_budgeted_prompt(
+            &settings.custom_prompt,
+            &kora_terms,
+            &feedback_terms,
+            context::MAX_PROMPT_TOKENS,
+        );
+        (budgeted.prompt, budgeted.hotwords)
     } else {
-        String::new()
+        (String::new(), String::new())
     };
-    let prompt = merge_prompt(&glossary, &settings.custom_prompt);
-    let client = transcribe_client()?;
+    let client = transcribe_client().map_err(|_| {
+        format_transcribe_connect_error(&settings.locale, &settings.asr_url())
+    })?;
     let file = reqwest::multipart::Part::bytes(wav_bytes)
         .file_name("audio.wav")
         .mime_str("audio/wav")
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| format_transcribe_server_error(&settings.locale))?;
     let mut form = reqwest::multipart::Form::new()
         .part("file", file)
         .text("prompt", prompt)
-        .text("denoise", settings.denoise.clone());
+        .text("denoise", settings.denoise.clone())
+        .text(
+            "glossary_postprocess",
+            if settings.glossary_postprocess {
+                "true"
+            } else {
+                "false"
+            },
+        );
+    if !hotwords.trim().is_empty() {
+        form = form.text("hotwords", hotwords);
+    }
+    let language = settings.language.trim();
+    if !language.is_empty() && !language.eq_ignore_ascii_case("auto") {
+        form = form.text("language", language.to_string());
+    }
     if !settings.speaker_profile.trim().is_empty() {
         form = form.text("speaker_profile", settings.speaker_profile.clone());
     }
@@ -701,7 +835,10 @@ pub async fn transcribe_wav(
         let body = resp.text().await.unwrap_or_default();
         return Err(format_transcribe_http_error(status, &body, &settings.locale));
     }
-    let value: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let value: Value = resp
+        .json()
+        .await
+        .map_err(|_| format_transcribe_server_error(&settings.locale))?;
     let text = value
         .get("text")
         .and_then(Value::as_str)
@@ -715,29 +852,49 @@ pub async fn transcribe_wav(
         .and_then(Value::as_u64)
         .or_else(|| value.get("duration_ms").and_then(Value::as_u64))
         .unwrap_or_else(|| u64::try_from(started.elapsed().as_millis()).unwrap_or(0));
-    Ok(Transcript { text, latency_ms })
+    let model = value
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    Ok(Transcript {
+        text,
+        latency_ms,
+        model,
+    })
 }
 
 pub async fn send_feedback(
     asr_url: &str,
     original_text: &str,
     corrected_text: &str,
+    audio_wav: Option<Vec<u8>>,
+    locale: &str,
 ) -> Result<(), String> {
-    let client = transcribe_client()?;
+    let client = transcribe_client().map_err(|_| format_feedback_error(locale))?;
     let endpoint = format!("{}/v1/feedback", trim_slash(asr_url));
-    let resp = client
-        .post(endpoint)
-        .json(&serde_json::json!({
+    let request = if let Some(bytes) = audio_wav.filter(|bytes| !bytes.is_empty()) {
+        let file = reqwest::multipart::Part::bytes(bytes)
+            .file_name("clip.wav")
+            .mime_str("audio/wav")
+            .map_err(|_| format_feedback_error(locale))?;
+        let form = reqwest::multipart::Form::new()
+            .text("asr_raw", original_text.to_string())
+            .text("user_corrected", corrected_text.to_string())
+            .part("audio", file);
+        client.post(endpoint).multipart(form)
+    } else {
+        client.post(endpoint).json(&serde_json::json!({
             "asr_raw": original_text,
             "user_corrected": corrected_text,
         }))
+    };
+    let resp = request
         .send()
         .await
-        .map_err(|e| format!("feedback: {e}"))?;
+        .map_err(|_| format_feedback_error(locale))?;
     if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(format!("feedback HTTP {status}: {body}"));
+        return Err(format_feedback_error(locale));
     }
     Ok(())
 }
@@ -753,53 +910,13 @@ mod tests {
         dir
     }
 
-    fn touch_model(dir: &Path) {
-        fs::create_dir_all(dir).unwrap();
-        fs::write(dir.join("model.bin"), b"x").unwrap();
-    }
-
     #[test]
     fn strip_windows_unc_prefix() {
         assert_eq!(
-            strip_windows_prefix(r"\\?\D:\hf_cache\exported\exp07_dpo_grpo"),
-            r"D:\hf_cache\exported\exp07_dpo_grpo"
+            strip_windows_prefix(r"\\?\D:\hf_cache\exported\v6\exp13_v6_large_v3_grpo"),
+            r"D:\hf_cache\exported\v6\exp13_v6_large_v3_grpo"
         );
         assert_eq!(strip_windows_prefix(r"D:\models"), r"D:\models");
-    }
-
-    #[test]
-    fn discovers_ct2_models_and_marks_exp07_recommended() {
-        let root = scratch();
-        let v2 = root.join("v2_4way");
-        touch_model(&v2.join("exp07_dpo_grpo"));
-        touch_model(&v2.join("soup_dpo50_grpo50"));
-        touch_model(&root.join("other_model"));
-        fs::create_dir_all(root.join("a").join("b").join("c").join("d")).unwrap();
-        fs::write(
-            root.join("a").join("b").join("c").join("d").join("model.bin"),
-            b"too-deep",
-        )
-        .unwrap();
-        touch_model(&root.join("a").join("b").join("c_ok"));
-
-        let result = discover_models_in(std::slice::from_ref(&root), r"D:\missing-repo");
-        let names: Vec<_> = result.models.iter().map(|m| m.name.as_str()).collect();
-        assert!(names.contains(&"exp07_dpo_grpo"));
-        assert!(names.contains(&"soup_dpo50_grpo50"));
-        assert!(names.contains(&"other_model"));
-        assert!(names.contains(&"c_ok"));
-        assert!(!names.contains(&"d"));
-        let rec = result
-            .models
-            .iter()
-            .find(|m| m.name == "exp07_dpo_grpo")
-            .unwrap();
-        assert!(rec.recommended);
-        assert_eq!(
-            result.recommended_model.as_deref(),
-            Some(rec.path.as_str())
-        );
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -839,17 +956,6 @@ mod tests {
     }
 
     #[test]
-    fn merge_prompt_joins_glossary_and_custom() {
-        assert_eq!(merge_prompt("  ", "  "), "");
-        assert_eq!(merge_prompt("MAPPO, MEC", ""), "MAPPO, MEC");
-        assert_eq!(merge_prompt("", "be concise"), "be concise");
-        assert_eq!(
-            merge_prompt("MAPPO, MEC", "be concise"),
-            "MAPPO, MEC\nbe concise"
-        );
-    }
-
-    #[test]
     fn glossary_parser_reads_kora_payloads() {
         let json = serde_json::json!({
             "domain_glossary": ["MAPPO", "MEC", "Multi-UAV"]
@@ -873,50 +979,36 @@ mod tests {
 
     #[test]
     fn glossary_body_without_terms_is_empty() {
-        assert_eq!(
-            glossary_text_from_body(r#"{"ok":true,"count":0}"#),
-            ""
-        );
+        assert_eq!(glossary_text_from_body(r#"{"ok":true,"count":0}"#), "");
         assert_eq!(glossary_text_from_body("MAPPO, MEC"), "MAPPO, MEC");
         assert_eq!(glossary_text_from_body(""), "");
     }
 
     #[test]
     fn ct2_export_dir_uses_parent_folder_as_display_name() {
-        let dir = PathBuf::from(r"D:\hf_cache\exported\v2_4way\exp07_dpo_grpo\ct2_int8_fp16");
+        let dir = PathBuf::from(r"D:\hf_cache\exported\v6\exp13_v6_large_v3_grpo\ct2_int8_fp16");
         assert_eq!(
-            model_dir_display_name(&dir, r"D:\hf_cache\exported\v2_4way\exp07_dpo_grpo\ct2_int8_fp16"),
-            "exp07_dpo_grpo"
+            model_dir_display_name(
+                &dir,
+                r"D:\hf_cache\exported\v6\exp13_v6_large_v3_grpo\ct2_int8_fp16"
+            ),
+            "exp13_v6_large_v3_grpo"
         );
-        let soup = PathBuf::from(r"D:\hf_cache\exported\v2_4way\soup_dpo50_grpo50\ct2_int8_fp16");
+        let soup = PathBuf::from(r"D:\hf_cache\exported\v4\soups\soup_demo_mix\ct2_int8_fp16");
         assert_eq!(
             model_dir_display_name(&soup, soup.to_string_lossy().as_ref()),
-            "soup_dpo50_grpo50"
+            "soup_demo_mix"
         );
-        let prefix = PathBuf::from(r"D:\models\exp07_dpo_grpo\CT2_FLOAT16");
+        let prefix = PathBuf::from(r"D:\models\v5-turbo-fast\CT2_FLOAT16");
         assert_eq!(
             model_dir_display_name(&prefix, prefix.to_string_lossy().as_ref()),
-            "exp07_dpo_grpo"
+            "v5-turbo-fast"
         );
-        let plain = PathBuf::from(r"D:\models\exp07_dpo_grpo");
+        let plain = PathBuf::from(r"D:\models\v6-large-v3-pro");
         assert_eq!(
             model_dir_display_name(&plain, plain.to_string_lossy().as_ref()),
-            "exp07_dpo_grpo"
+            "v6-large-v3-pro"
         );
-
-        let root = scratch();
-        let nested = root.join("exp07_dpo_grpo").join("ct2_int8_fp16");
-        touch_model(&nested);
-        let result = discover_models_in(std::slice::from_ref(&root), r"D:\missing-repo");
-        let found = result
-            .models
-            .iter()
-            .find(|model| model.path.replace('\\', "/").ends_with("exp07_dpo_grpo/ct2_int8_fp16")
-                || model.path.ends_with("ct2_int8_fp16"))
-            .expect("nested ct2 model");
-        assert_eq!(found.name, "exp07_dpo_grpo");
-        assert!(found.recommended);
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -956,10 +1048,10 @@ mod tests {
             "已复制到剪贴板，请按 Ctrl+V 粘贴"
         );
         assert_eq!(
-            history_model_label(r"D:\hf_cache\exported\exp07_dpo_grpo\ct2_int8_fp16"),
-            "exp07_dpo_grpo"
+            history_model_label(r"D:\hf_cache\exported\v6\exp13_v6_large_v3_grpo\ct2_int8_fp16"),
+            "exp13_v6_large_v3_grpo"
         );
-        assert_eq!(waking_engine_message("zh-CN"), "正在唤醒本机 RTX 4060 语音引擎…");
+        assert_eq!(waking_engine_message("zh-CN"), "正在唤醒本地语音引擎…");
         assert_eq!(waking_engine_message("en"), "Waking local voice engine…");
     }
 
@@ -975,7 +1067,7 @@ mod tests {
         };
         assert!(!should_start_managed_engine(&settings, true));
         assert!(!should_start_managed_engine(&settings, false));
-        settings.model_path = r"D:\models\exp07".into();
+        settings.model_path = r"D:\models\v6-large-v3-pro".into();
         assert!(should_start_managed_engine(&settings, false));
         settings.auto_start_engine = false;
         assert!(!should_start_managed_engine(&settings, false));
@@ -983,5 +1075,44 @@ mod tests {
         settings.asr_mode = "external".into();
         assert!(!should_start_managed_engine(&settings, false));
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn parse_health_payload_reads_runtime_fields() {
+        let body = r#"{
+            "loaded": true,
+            "model": "v6-large-v3-pro",
+            "model_path": "D:\\models\\v6-large-v3-pro",
+            "device": "cuda",
+            "compute_type": "int8_float16",
+            "vram_mb": 2040.5,
+            "cold_start_sec": 1.25,
+            "speaker_encoder": "cam++"
+        }"#;
+        let health = parse_health_payload(200, body, None);
+        assert!(health.ok);
+        assert_eq!(health.status, 200);
+        assert_eq!(health.model.as_deref(), Some("v6-large-v3-pro"));
+        assert_eq!(health.device.as_deref(), Some("cuda"));
+        assert_eq!(health.compute_type.as_deref(), Some("int8_float16"));
+        assert_eq!(health.vram_mb, Some(2040.5));
+        assert_eq!(health.cold_start_sec, Some(1.25));
+        assert_eq!(health.speaker_encoder.as_deref(), Some("cam++"));
+        let loading = parse_health_payload(503, r#"{"loaded":false}"#, None);
+        assert!(!loading.ok);
+        assert_eq!(loading.status, 503);
+    }
+
+    #[test]
+    fn engine_status_marks_shared_instance_when_health_ok() {
+        let mut engine = ManagedEngine::default();
+        let idle = engine.status("managed", false);
+        assert!(!idle.running);
+        assert!(!idle.managed_by_self);
+        assert!(!idle.shared_instance);
+        let shared = engine.status("managed", true);
+        assert!(shared.running);
+        assert!(!shared.managed_by_self);
+        assert!(shared.shared_instance);
     }
 }

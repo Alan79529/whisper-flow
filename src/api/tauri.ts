@@ -4,14 +4,19 @@ import {
   DEFAULT_SETTINGS,
   DOWN_HEALTH,
   EMPTY_DISCOVER,
+  EMPTY_GPU,
+  EMPTY_HUB,
   IDLE_ENGINE,
   IDLE_SNAPSHOT,
   type AppSettings,
   type DiscoverResult,
+  type DownloadProgress,
   type EngineStatus,
+  type GpuInfo,
   type HealthStatus,
   type HistoryItem,
   type LevelPayload,
+  type ModelHubSnapshot,
   type StateSnapshot,
 } from "../types";
 
@@ -20,6 +25,7 @@ export const EVENT_LEVEL = "whisperflow://level";
 export const EVENT_HISTORY = "whisperflow://history-updated";
 export const EVENT_ENGINE = "whisperflow://engine";
 export const EVENT_LOCALE = "whisperflow://locale";
+export const EVENT_DOWNLOAD = "whisperflow://download-progress";
 
 async function invokeSafe<T>(
   cmd: string,
@@ -117,6 +123,36 @@ export async function copyToClipboard(text: string): Promise<void> {
   }
 }
 
+export async function getGpuInfo(): Promise<GpuInfo> {
+  return invokeSafe("get_gpu_info", undefined, EMPTY_GPU);
+}
+
+export async function fetchModelHub(): Promise<ModelHubSnapshot> {
+  return invokeSafe("fetch_model_hub", undefined, EMPTY_HUB);
+}
+
+export async function downloadHubModel(modelId: string): Promise<string> {
+  return invoke<string>("download_hub_model", { model_id: modelId });
+}
+
+export async function cancelModelDownload(): Promise<void> {
+  await invoke("cancel_model_download");
+}
+
+export async function switchVoiceModel(
+  modelPath: string,
+  modelName?: string | null,
+): Promise<HealthStatus> {
+  return invoke<HealthStatus>("switch_voice_model", {
+    model_path: modelPath,
+    model_name: modelName ?? null,
+  });
+}
+
+export async function syncKoraAsrEndpoint(): Promise<string> {
+  return invoke<string>("sync_kora_asr_endpoint");
+}
+
 async function subscribe<T>(
   event: string,
   handler: (payload: T) => void,
@@ -150,4 +186,10 @@ export function onEngine(handler: () => void): Promise<UnlistenFn> {
 
 export function onLocale(handler: (locale: string) => void): Promise<UnlistenFn> {
   return subscribe(EVENT_LOCALE, handler);
+}
+
+export function onDownloadProgress(
+  handler: (payload: DownloadProgress) => void,
+): Promise<UnlistenFn> {
+  return subscribe(EVENT_DOWNLOAD, handler);
 }

@@ -1,118 +1,69 @@
 # WhisperFlow
 
-Desktop dictation for Chinese–English code-switching. Hold a global hotkey, speak, and WhisperFlow transcribes on a local **whisper-cs-asr** GPU server, then pastes at the caret. A floating Dynamic Island pill shows recording, transcribing, pasted, and error states. The dashboard is a bilingual (简体中文 / English) macOS-style control surface for history, hotkeys, Kora glossary sync, and an Ollama-style voice engine.
+Lightweight desktop dictation companion for **[whisper-cs-asr](https://huggingface.co/xiaoli1234/whisper-cs-asr)** (Chinese–English code-switching ASR). Press a global hotkey, speak, and WhisperFlow transcribes locally on your GPU and pastes cleanly at the active cursor — with a minimal `280×64` Dynamic-Island waveform pill, Official Model Hub downloader, in-place GPU model hot-switching, App-Aware glossary budgeting, and optional Kora coexistence.
 
-WhisperFlow 是中英夹杂口授桌面端：全局快捷键录音，本地 `whisper-cs-asr` 转写，自动粘贴到当前光标。悬浮胶囊显示录音 / 转写 / 已粘贴 / 错误。主界面可切换简体中文与 English，管理历史、快捷键、Kora 热词和本机语音引擎。
+WhisperFlow 是开源中英混说语音模型 **`whisper-cs-asr` v6.0** 的轻量桌面伴侣应用：全局快捷键录音、本地 GPU 推理、自动粘贴到当前光标；提供官方模型中心（Hugging Face + 国内 `hf-mirror.com` 自动回退与 SHA256 校验）、单卡无峰值显存热切换、前台应用感知词表、Kora 共享显存联动与 M4 纠错飞轮。
 
-## Features 功能
+---
 
-- Global hotkey dictation (default `Alt+Space`) with **toggle** or **push-to-talk**
-- Auto-paste at the caret, optional clipboard restore
-- Floating 280×64 pill: live waveform, timer, cancel
-- History with RTX 4060 latency, copy, delete, and **M4 flywheel** corrections (`POST /v1/feedback`)
-- Kora glossary sync (`http://127.0.0.1:7788/v1/glossary`) injected into the ASR prompt
-- Managed local engine (port `18000`) or an external ASR URL
-- Spectral denoise + optional speaker profile
-- Universal Agent Skill at `skills/whisper-flow/SKILL.md`
+## Official Flagship Models 官方旗舰模型
 
-- 全局快捷键听写（默认 `Alt+Space`），支持按一下切换 / 按住说话
-- 自动粘贴到光标，可恢复原剪贴板
-- 280×64 悬浮胶囊：波形、计时、取消
-- 历史记录含推理时延、复制、删除、纠错回流 M4
-- Kora 知识库热词联动
-- 本机一键托管或外部 URL
-- 频谱降噪与声纹档案
-- Agent Skill：`skills/whisper-flow/SKILL.md`
+Hosted at [`xiaoli1234/whisper-cs-asr`](https://huggingface.co/xiaoli1234/whisper-cs-asr) (`manifest.json`, CTranslate2 `int8_float16`):
 
-## Requirements 环境
+| Model ID | Tier | Architecture | Size | VRAM (Min / Rec) | Best For |
+| :--- | :--- | :--- | :---: | :---: | :--- |
+| **`v6-large-v3-pro`** *(Default)* | Pro (32D) | `whisper-large-v3` (`exp13` + Step A) | ~1.48 GB | 3.0 / 6.0 GB | 8 GB+ GPU primary high accuracy, strong Chinese semantics & noisy rooms |
+| **`v5-turbo-fast`** | Fast (4D) | `whisper-large-v3-turbo` (`exp10` + Step A) | ~781 MB | 2.0 / 4.0 GB | Ultra-fast dictation, 4–6 GB GPUs, low-latency frequent input |
 
+WhisperFlow automatically probes your local GPU VRAM on launch, recommends the matching flagship tier, and supports **three clean ways to connect**:
+1. **Official Model Hub** — 1-click download from Hugging Face / `hf-mirror.com` (resumable + SHA256 verified) and instant in-place hot-switch.
+2. **Local Model Folder** — Point directly to any local CTranslate2 directory (automatically discovers pre-exported weights with real disk sizes).
+3. **External / Remote API** — Connect to any already-running `whisper-cs-asr` or OpenAI-compatible `/v1/audio/transcriptions` server.
+
+---
+
+## Core Capabilities 核心能力
+
+- **Global Hotkey + Minimal `280×64` Pill**: Default `Alt+Space`, supports **Toggle** or **Push-to-Talk**, non-focus-stealing waveform capsule, auto-paste with clipboard backup & restore.
+- **In-Place Model Hot-Switching (`POST /v1/models/switch`)**: Safely frees old GPU VRAM before loading new weights under a single-GPU lock — no double-VRAM spike on 8 GB GPUs.
+- **App-Aware Context & `<= 220` Token Budget**: Automatically injects Kora glossary + M4 personal hotwords + custom prompt in technical apps (Cursor, VS Code, Terminal, Kora), and suppresses technical glossary bias in casual chat apps (WeChat, QQ, etc.).
+- **Step A Zero-Hallucination Spelling Repair**: Per-request `glossary_postprocess` toggle for deterministic technical term casing/spelling normalization with 0% distractor insertion.
+- **Shared-Instance Coexistence with Kora**: Automatically detects and reuses an already-running local `whisper-cs-asr` server (never kills externally owned servers on exit), plus 1-click **Sync to Kora** (`PUT /v1/asr/config`) so WhisperFlow and Kora share a single VRAM footprint.
+- **M4 Audio + Text Flywheel**: Optionally caches up to 30 recent local 16 kHz WAV clips (deleted immediately when you delete/clear history) so corrections upload `(audio, asr_raw, user_corrected)` to `POST /v1/feedback` for local Personal LoRA fine-tuning.
+- **Universal Agent Voice Skill**: [skills/whisper-flow/SKILL.md](skills/whisper-flow/SKILL.md).
+
+---
+
+## Development & Build 开发与构建
+
+### Requirements
 - Node.js 20+
-- Rust (stable) + [Tauri CLI 2](https://v2.tauri.app/start/prerequisites/) (`cargo install tauri-cli --version "^2"`)
-- Windows 10/11 (current target)
-- Optional: local [whisper-cs-asr](../whisper-cs-asr) repo with a CTranslate2 model such as `exp07_dpo_grpo`
-- Optional: Kora / dsh-pkb at `http://127.0.0.1:7788`
+- Rust (stable) + [Tauri CLI 2](https://v2.tauri.app/start/prerequisites/)
+- Windows 10/11
+- Local [`whisper-cs-asr`](../whisper-cs-asr) engine (default repo path `D:\workspace\oss\whisper-cs-asr`) or an external ASR endpoint
+- Optional: [Kora](../kora) at `http://127.0.0.1:7788`
 
-## Install 安装
+### Commands
 
-```bash
+```powershell
+# Install frontend deps
 npm install
-```
 
-Dev UI only (Vite on port **5174**):
-
-```bash
-npm run dev
-```
-
-Desktop app (starts Vite, then the Tauri windows + tray):
-
-```bash
-cargo tauri dev
-```
-
-Production web build (the step Tauri `beforeBuildCommand` runs):
-
-```bash
+# Frontend checks
 npm run typecheck
 npm test
 npm run build
+
+# Rust checks (zero unsafe, zero clippy warnings)
+cd src-tauri
+cargo test
+cargo clippy --all-targets -- -D warnings
+
+# Run desktop app in dev mode
+npx --yes @tauri-apps/cli@2 dev
+
+# Build Windows NSIS installer
+npx --yes @tauri-apps/cli@2 build
 ```
 
-NSIS installer:
-
-```bash
-cargo tauri build
-```
-
-Settings and history live under `%LOCALAPPDATA%\WhisperFlow\`.
-
-配置与历史保存在 `%LOCALAPPDATA%\WhisperFlow\`。
-
-## Global shortcut 全局快捷键
-
-| Mode | Behavior |
-| --- | --- |
-| Toggle（按一下切换） | Press `Alt+Space` to start recording; press again to stop, transcribe, and paste |
-| Push-to-talk（长按说话） | Hold `Alt+Space` to talk; release to transcribe and paste |
-
-Presets in the dashboard: `Alt+Space`, `Ctrl+Shift+Space`, `Alt+Q`, `F9`, plus a custom shortcut. If registration fails, WhisperFlow keeps the previous hotkey and shows the error.
-
-The tray icon also exposes Start/Stop Dictation, Open Dashboard, Start/Stop Voice Engine, and Quit. Closing the dashboard hides it; the app stays in the tray.
-
-系统托盘可开始/停止听写、打开面板、启停语音引擎。关闭主窗口只是隐藏，进程仍在托盘中。
-
-## Voice engine 语音引擎
-
-**Managed Local** launches `whisper-cs-asr` from the configured repo path (default `D:\VscodeProject\Python\Project\whisper-cs-asr`) on `127.0.0.1:18000`. WhisperFlow prefers `.venv\Scripts\whisper-cs-asr-server.exe`, then venv Python `-m whisper_cs_asr.server`, then `uv run whisper-cs-asr-server`.
-
-**External / Remote URL** points at an already running server. Use **Check Health** against `GET /health`.
-
-Discover models under `D:\hf_cache\exported\v2_4way` (and related roots). `exp07_dpo_grpo` is marked recommended.
-
-## Kora integration 知识库热词
-
-Enable **Kora 知识库热词联动**, set `kora_server_url` (default `http://127.0.0.1:7788`), and **测试拉取热词 / Test Glossary**. WhisperFlow reads `/v1/glossary` and prepends terms such as `Multi-UAV, MEC, MAPPO` to the transcription prompt together with your custom prompt.
-
-If Kora is offline, dictation still runs; the glossary is simply empty.
-
-Kora 离线时听写仍可用，只是没有热词。
-
-## Agent Skill
-
-Any agent can call the same stack WhisperFlow uses:
-
-- HTTP: `/health`, `POST /v1/audio/transcriptions`, `POST /v1/feedback`, WebSocket `/v1/audio/stream`
-- stdio MCP: `uv run python -m whisper_cs_asr.mcp_server --server-url http://127.0.0.1:18000`
-
-Copy `skills/whisper-flow/SKILL.md` into Cursor / Claude Code / Antigravity skill directories, or point the agent at this repository path.
-
-任意 Agent 都可按 Skill 文档调用同一套 HTTP / MCP 接口；Kora 热词可写进 `prompt`。
-
-## Frontend scripts
-
-| Script | Command |
-| --- | --- |
-| `npm run dev` | Vite on port 5174 |
-| `npm run typecheck` | `tsc --noEmit` |
-| `npm test` | `vitest run` |
-| `npm run build` | `vite build` → `dist/` |
+Settings, history, downloaded models, and optional rolling feedback audio cache live under `%LOCALAPPDATA%\WhisperFlow\`.

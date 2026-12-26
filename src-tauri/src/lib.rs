@@ -2,12 +2,14 @@
 
 mod audio;
 mod config;
+mod context;
 mod engine;
+mod models;
 mod paste;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -23,6 +25,7 @@ use crate::config::{AppSettings, HistoryItem, Paths};
 const ENGINE_EVENT: &str = "whisperflow://engine";
 const LOCALE_EVENT: &str = "whisperflow://locale";
 const STATE_EVENT: &str = "whisperflow://state";
+const DOWNLOAD_EVENT: &str = "whisperflow://download-progress";
 
 struct EngineStartGate(tokio::sync::Mutex<()>);
 
@@ -39,6 +42,8 @@ pub struct AppState {
     from_ui: AtomicBool,
     duration_capped: AtomicBool,
     started_at: Mutex<Option<Instant>>,
+    download_cancel: Arc<AtomicBool>,
+    active_context: Mutex<context::ForegroundContext>,
 }
 
 impl AppState {
@@ -47,16 +52,23 @@ impl AppState {
         let _ = config::ensure_dir(&paths.root);
         let settings_existed = paths.settings_file().is_file();
         let mut settings = AppSettings::load(&paths);
-        if settings.model_path.trim().is_empty() {
+        let mut dirty = config::migrate_legacy_settings(&mut settings);
+        let model_missing = settings.model_path.trim().is_empty()
+            || !Path::new(settings.model_path.trim()).is_dir();
+        if model_missing {
             let discovered = engine::discover_models();
-            if let Some(path) = discovered.recommended_model {
-                settings.model_path = path;
+            if let Some(model) = discovered.models.iter().find(|item| item.recommended) {
+                settings.model_path = model.path.clone();
+                dirty = true;
             }
-            if Path::new(&discovered.repo_path).is_dir() {
+            if Path::new(&discovered.repo_path).is_dir()
+                && settings.repo_path != discovered.repo_path
+            {
                 settings.repo_path = discovered.repo_path;
+                dirty = true;
             }
-            let _ = settings.save(&paths);
-        } else if !settings_existed {
+        }
+        if dirty || !settings_existed {
             let _ = settings.save(&paths);
         }
         let history = config::load_history(&paths);
@@ -73,6 +85,8 @@ impl AppState {
             from_ui: AtomicBool::new(false),
             duration_capped: AtomicBool::new(false),
             started_at: Mutex::new(None),
+            download_cancel: Arc::new(AtomicBool::new(false)),
+            active_context: Mutex::new(context::ForegroundContext::default()),
         }
     }
 }
@@ -122,10 +136,14 @@ fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
-fn emit_engine_status(app: &AppHandle) {
-    let state = app.state::<AppState>();
-    let mode = lock(&state.settings).asr_mode.clone();
-    let status = lock(&state.engine).status(&mode);
+async fn current_engine_status(app: &AppHandle) -> engine::EngineStatus {
+    let settings = lock(&app.state::<AppState>().settings).clone();
+    let health_ok = engine::check_asr_health(&settings.asr_url()).await.ok;
+    lock(&app.state::<AppState>().engine).status(&settings.asr_mode, health_ok)
+}
+
+async fn emit_engine_status(app: &AppHandle) {
+    let status = current_engine_status(app).await;
     let _ = app.emit(ENGINE_EVENT, status);
 }
 
@@ -154,7 +172,7 @@ async fn ensure_managed_engine_ready(
 
     let url = settings.asr_url();
     if engine::check_asr_health(&url).await.ok {
-        emit_engine_status(app);
+        emit_engine_status(app).await;
         return Ok(true);
     }
     if settings.asr_mode != "managed" {
@@ -169,7 +187,7 @@ async fn ensure_managed_engine_ready(
     let running = {
         let state = app.state::<AppState>();
         let mut engine = lock(&state.engine);
-        engine.status(&settings.asr_mode).running
+        engine.status(&settings.asr_mode, false).managed_by_self
     };
     if !running {
         let handle = app.clone();
@@ -184,7 +202,7 @@ async fn ensure_managed_engine_ready(
         if let Err(error) = started {
             return Err(engine::format_engine_start_error(&error, &settings.locale));
         }
-        emit_engine_status(app);
+        emit_engine_status(app).await;
     }
     let deadline = Instant::now() + timeout;
     loop {
@@ -192,7 +210,7 @@ async fn ensure_managed_engine_ready(
             return Ok(false);
         }
         if engine::check_asr_health(&url).await.ok {
-            emit_engine_status(app);
+            emit_engine_status(app).await;
             return Ok(true);
         }
         if Instant::now() >= deadline {
@@ -206,7 +224,7 @@ async fn auto_start_managed_engine(app: AppHandle) {
     let settings = lock(&app.state::<AppState>().settings).clone();
     let health = engine::check_asr_health(&settings.asr_url()).await;
     if health.ok {
-        emit_engine_status(&app);
+        emit_engine_status(&app).await;
         return;
     }
     if !engine::should_start_managed_engine(&settings, false) {
@@ -343,6 +361,7 @@ fn start_recording(app: &AppHandle, from_ui: bool) {
     state.duration_capped.store(false, Ordering::SeqCst);
     state.hide_gen.fetch_add(1, Ordering::SeqCst);
     *lock(&state.started_at) = Some(Instant::now());
+    *lock(&state.active_context) = context::detect_foreground_context();
     let session = state.transcribe_gen.fetch_add(1, Ordering::SeqCst) + 1;
     position_and_show_pill(app);
     let _ = app.emit(STATE_EVENT, lock(&state.snapshot).clone());
@@ -566,7 +585,13 @@ async fn complete_transcription(app: AppHandle, wav: Vec<u8>, duration_ms: u64, 
             }
         }
     }
-    match engine::transcribe_wav(wav, &settings).await {
+    let fg = lock(&app.state::<AppState>().active_context).clone();
+    let wav_for_cache = if settings.retain_feedback_audio {
+        Some(wav.clone())
+    } else {
+        None
+    };
+    match engine::transcribe_wav(wav, &settings, &fg).await {
         Ok(result) => {
             if !session_is_current(&app, session) {
                 return;
@@ -601,8 +626,12 @@ async fn complete_transcription(app: AppHandle, wav: Vec<u8>, duration_ms: u64, 
             if !session_is_current(&app, session) {
                 return;
             }
-            let model = engine::history_model_label(&settings.model_path);
-            let item = HistoryItem::new(
+            let model = if result.model.trim().is_empty() {
+                engine::history_model_label(&settings.model_path)
+            } else {
+                result.model.clone()
+            };
+            let mut item = HistoryItem::new(
                 result.text.clone(),
                 duration_ms,
                 result.latency_ms,
@@ -611,8 +640,18 @@ async fn complete_transcription(app: AppHandle, wav: Vec<u8>, duration_ms: u64, 
             );
             {
                 let state = app.state::<AppState>();
+                if let Some(bytes) = wav_for_cache {
+                    let cache_dir = state.paths.audio_cache_dir();
+                    if config::ensure_dir(&cache_dir).is_ok() {
+                        let filename = format!("{}.wav", item.id);
+                        if std::fs::write(cache_dir.join(&filename), bytes).is_ok() {
+                            item.audio_file = Some(filename);
+                        }
+                    }
+                }
                 let mut history = lock(&state.history);
                 config::push_history(&mut history, item);
+                config::prune_audio_cache(&state.paths, &history);
                 let _ = config::save_history(&state.paths, &history);
             }
             let _ = app.emit("whisperflow://history-updated", ());
@@ -639,35 +678,57 @@ async fn complete_transcription(app: AppHandle, wav: Vec<u8>, duration_ms: u64, 
 fn toggle_engine(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let handle = app.clone();
-        let result = tauri::async_runtime::spawn_blocking(move || {
-            let state = handle.state::<AppState>();
-            let settings = lock(&state.settings).clone();
-            let running = lock(&state.engine).status(&settings.asr_mode).running;
-            if running {
+        let settings = lock(&app.state::<AppState>().settings).clone();
+        let managed = lock(&app.state::<AppState>().engine)
+            .status(&settings.asr_mode, false)
+            .managed_by_self;
+        if managed {
+            let handle = app.clone();
+            let result = tauri::async_runtime::spawn_blocking(move || {
+                let state = handle.state::<AppState>();
                 let child = lock(&state.engine).take_child();
                 if let Some(child) = child {
                     engine::shutdown_child(child);
                 }
-                let mut engine = lock(&state.engine);
-                Ok(engine.status(&settings.asr_mode))
-            } else {
-                let mut engine = lock(&state.engine);
-                engine.start(&settings)
+                Ok::<(), String>(())
+            })
+            .await;
+            match result {
+                Ok(Ok(())) => emit_engine_status(&app).await,
+                Ok(Err(error)) => {
+                    eprintln!("whisper-flow engine stop failed: {error}");
+                    emit_engine_status(&app).await;
+                }
+                Err(error) => {
+                    eprintln!("whisper-flow engine toggle join failed: {error}");
+                    emit_engine_status(&app).await;
+                }
             }
+            return;
+        }
+        if engine::check_asr_health(&settings.asr_url()).await.ok {
+            emit_engine_status(&app).await;
+            return;
+        }
+        let handle = app.clone();
+        let result = tauri::async_runtime::spawn_blocking(move || {
+            let state = handle.state::<AppState>();
+            let settings = lock(&state.settings).clone();
+            let mut engine = lock(&state.engine);
+            engine.start(&settings)
         })
         .await;
         match result {
-            Ok(Ok(status)) => {
-                let _ = app.emit(ENGINE_EVENT, status);
+            Ok(Ok(_)) => {
+                emit_engine_status(&app).await;
             }
             Ok(Err(error)) => {
                 eprintln!("whisper-flow engine start failed: {error}");
-                emit_engine_status(&app);
+                emit_engine_status(&app).await;
             }
             Err(error) => {
                 eprintln!("whisper-flow engine toggle join failed: {error}");
-                emit_engine_status(&app);
+                emit_engine_status(&app).await;
             }
         }
     });
@@ -807,6 +868,7 @@ fn get_history(state: State<AppState>) -> Vec<HistoryItem> {
 #[tauri::command]
 fn clear_history(app: AppHandle, state: State<AppState>) -> Result<(), String> {
     lock(&state.history).clear();
+    config::prune_audio_cache(&state.paths, &[]);
     config::save_history(&state.paths, &[])?;
     let _ = app.emit("whisperflow://history-updated", ());
     Ok(())
@@ -817,6 +879,7 @@ fn delete_history_item(app: AppHandle, state: State<AppState>, id: String) -> Re
     {
         let mut history = lock(&state.history);
         config::delete_history_item(&mut history, &id);
+        config::prune_audio_cache(&state.paths, &history);
         config::save_history(&state.paths, &history)?;
     }
     let _ = app.emit("whisperflow://history-updated", ());
@@ -829,9 +892,12 @@ async fn send_history_feedback(
     id: String,
     corrected_text: Option<String>,
 ) -> Result<(), String> {
-    let (asr_url, original, corrected) = {
+    let (asr_url, locale, original, corrected, audio_wav) = {
         let state = app.state::<AppState>();
-        let url = lock(&state.settings).asr_url();
+        let settings = lock(&state.settings);
+        let url = settings.asr_url();
+        let locale = settings.locale.clone();
+        drop(settings);
         let mut history = lock(&state.history);
         let item = history
             .iter_mut()
@@ -849,9 +915,13 @@ async fn send_history_feedback(
             return Err("no corrected text".into());
         }
         item.edited_text = corrected.clone();
-        (url, original, corrected)
+        let audio_wav = item.audio_file.as_ref().and_then(|name| {
+            let path = state.paths.audio_cache_dir().join(name);
+            std::fs::read(path).ok().filter(|bytes| !bytes.is_empty())
+        });
+        (url, locale, original, corrected, audio_wav)
     };
-    engine::send_feedback(&asr_url, &original, &corrected).await?;
+    engine::send_feedback(&asr_url, &original, &corrected, audio_wav, &locale).await?;
     {
         let state = app.state::<AppState>();
         let mut history = lock(&state.history);
@@ -882,33 +952,35 @@ fn cancel_dictation(app: AppHandle) -> StateSnapshot {
 }
 
 #[tauri::command]
-fn discover_voice_engine() -> engine::DiscoverResult {
+fn discover_voice_engine() -> models::DiscoverResult {
     engine::discover_models()
 }
 
 #[tauri::command]
-fn get_voice_engine_status(state: State<AppState>) -> engine::EngineStatus {
-    let mode = lock(&state.settings).asr_mode.clone();
-    lock(&state.engine).status(&mode)
+async fn get_voice_engine_status(app: AppHandle) -> engine::EngineStatus {
+    current_engine_status(&app).await
 }
 
 #[tauri::command]
 async fn start_voice_engine(app: AppHandle) -> Result<engine::EngineStatus, String> {
+    let settings = lock(&app.state::<AppState>().settings).clone();
+    if engine::check_asr_health(&settings.asr_url()).await.ok {
+        let status = current_engine_status(&app).await;
+        let _ = app.emit(ENGINE_EVENT, status.clone());
+        return Ok(status);
+    }
     let handle = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
         let state = handle.state::<AppState>();
         let settings = lock(&state.settings).clone();
-        let previous = lock(&state.engine).take_child();
-        if let Some(child) = previous {
-            engine::shutdown_child(child);
-        }
         let mut engine = lock(&state.engine);
         engine.start(&settings)
     })
     .await
     .map_err(|e| format!("engine start join: {e}"))?;
     match result {
-        Ok(status) => {
+        Ok(_) => {
+            let status = current_engine_status(&app).await;
             let _ = app.emit(ENGINE_EVENT, status.clone());
             Ok(status)
         }
@@ -930,8 +1002,7 @@ async fn stop_voice_engine(app: AppHandle) -> engine::EngineStatus {
         }
     })
     .await;
-    let mode = lock(&app.state::<AppState>().settings).asr_mode.clone();
-    let status = lock(&app.state::<AppState>().engine).status(&mode);
+    let status = current_engine_status(&app).await;
     let _ = app.emit(ENGINE_EVENT, status.clone());
     status
 }
@@ -967,6 +1038,164 @@ async fn pick_folder() -> Result<Option<String>, String> {
 #[tauri::command]
 fn copy_to_clipboard(text: String) -> Result<(), String> {
     paste::copy_text(&text)
+}
+
+#[tauri::command]
+fn get_gpu_info() -> models::GpuInfo {
+    models::probe_gpu_info()
+}
+
+#[tauri::command]
+async fn fetch_model_hub(app: AppHandle) -> models::ModelHubSnapshot {
+    let (repo_id, preferred_mirror, model_path, models_dir) = {
+        let state = app.state::<AppState>();
+        let settings = lock(&state.settings);
+        (
+            settings.hub_repo_id.clone(),
+            settings.preferred_mirror.clone(),
+            settings.model_path.clone(),
+            state.paths.models_dir(),
+        )
+    };
+    models::fetch_model_hub(&repo_id, &preferred_mirror, &model_path, &models_dir).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn download_hub_model(app: AppHandle, model_id: String) -> Result<String, String> {
+    let (repo_id, preferred_mirror, locale, models_dir, cancel) = {
+        let state = app.state::<AppState>();
+        state.download_cancel.store(false, Ordering::SeqCst);
+        let settings = lock(&state.settings);
+        (
+            settings.hub_repo_id.clone(),
+            settings.preferred_mirror.clone(),
+            settings.locale.clone(),
+            state.paths.models_dir(),
+            Arc::clone(&state.download_cancel),
+        )
+    };
+    let emit_app = app.clone();
+    let result = models::download_hub_model(
+        &repo_id,
+        &model_id,
+        &preferred_mirror,
+        &models_dir,
+        &locale,
+        cancel,
+        move |progress| {
+            let _ = emit_app.emit(DOWNLOAD_EVENT, progress);
+        },
+    )
+    .await;
+    match result {
+        Ok(path) => Ok(engine::strip_windows_prefix(&path.to_string_lossy())),
+        Err(error) => Err(models::map_download_error(&error, &locale)),
+    }
+}
+
+#[tauri::command]
+fn cancel_model_download(state: State<AppState>) {
+    state.download_cancel.store(true, Ordering::SeqCst);
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn switch_voice_model(
+    app: AppHandle,
+    model_path: String,
+    model_name: Option<String>,
+) -> Result<engine::HealthStatus, String> {
+    let mut settings = lock(&app.state::<AppState>().settings).clone();
+    let url = settings.asr_url();
+    let need_managed_restart = {
+        let gate = app.state::<EngineStartGate>();
+        let _guard = gate.0.lock().await;
+        let healthy = engine::check_asr_health(&url).await.ok;
+        if !healthy {
+            if settings.asr_mode != "managed" {
+                persist_model_path(&app, &model_path)?;
+                return Err(engine::format_transcribe_connect_error(
+                    &settings.locale,
+                    &url,
+                ));
+            }
+            true
+        } else {
+            match engine::switch_model_in_place(
+                &url,
+                &model_path,
+                model_name.as_deref(),
+                &settings.locale,
+            )
+            .await?
+            {
+                engine::SwitchOutcome::Switched(health) => {
+                    persist_model_path(&app, &model_path)?;
+                    lock(&app.state::<AppState>().engine).set_model_path(model_path);
+                    drop(_guard);
+                    emit_engine_status(&app).await;
+                    return Ok(health);
+                }
+                engine::SwitchOutcome::Unsupported => {
+                    if settings.asr_mode != "managed" {
+                        return Err(if engine::is_english_locale(&settings.locale) {
+                            "This voice engine does not support in-place model switching.".into()
+                        } else {
+                            "当前语音引擎不支持原地切换模型".into()
+                        });
+                    }
+                    let handle = app.clone();
+                    let _ = tauri::async_runtime::spawn_blocking(move || {
+                        let state = handle.state::<AppState>();
+                        let child = lock(&state.engine).take_child();
+                        if let Some(child) = child {
+                            engine::shutdown_child(child);
+                        }
+                    })
+                    .await;
+                    true
+                }
+            }
+        }
+    };
+
+    if need_managed_restart {
+        persist_model_path(&app, &model_path)?;
+        settings.model_path = model_path;
+        ensure_managed_engine_ready(
+            &app,
+            &settings,
+            Duration::from_millis(400),
+            Duration::from_secs(60),
+            None,
+        )
+        .await?;
+        emit_engine_status(&app).await;
+    }
+    Ok(engine::check_asr_health(&settings.asr_url()).await)
+}
+
+fn persist_model_path(app: &AppHandle, model_path: &str) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let mut current = lock(&state.settings);
+    current.model_path = model_path.to_string();
+    let synced = current.clone().synced_for_persist();
+    synced.save(&state.paths)?;
+    *current = synced;
+    Ok(())
+}
+
+#[tauri::command]
+async fn sync_kora_asr_endpoint(app: AppHandle) -> Result<String, String> {
+    let (kora_url, asr_url, locale) = {
+        let state = app.state::<AppState>();
+        let settings = lock(&state.settings);
+        (
+            settings.kora_server_url.clone(),
+            settings.asr_url(),
+            settings.locale.clone(),
+        )
+    };
+    engine::sync_kora_asr_url(&kora_url, &asr_url, &locale).await
 }
 
 fn intercept_main_close(window: &Window, event: &WindowEvent) {
@@ -1016,7 +1245,13 @@ pub fn run() {
             check_asr_health,
             check_kora_glossary,
             pick_folder,
-            copy_to_clipboard
+            copy_to_clipboard,
+            get_gpu_info,
+            fetch_model_hub,
+            download_hub_model,
+            cancel_model_download,
+            switch_voice_model,
+            sync_kora_asr_endpoint
         ])
         .build(tauri::generate_context!())
         .expect("error while building WhisperFlow");
@@ -1050,12 +1285,14 @@ mod tests {
     #[test]
     fn history_model_strips_ct2_export_dirname() {
         assert_eq!(
-            engine::history_model_label(r"D:\hf_cache\exported\v2_4way\exp07_dpo_grpo\ct2_int8_fp16"),
-            "exp07_dpo_grpo"
+            engine::history_model_label(
+                r"D:\hf_cache\exported\v6\exp13_v6_large_v3_grpo\ct2_int8_fp16",
+            ),
+            "exp13_v6_large_v3_grpo"
         );
         assert_eq!(
-            engine::history_model_label(r"\\?\D:\models\soup_dpo50_grpo50\ct2_int8_fp16"),
-            "soup_dpo50_grpo50"
+            engine::history_model_label(r"\\?\D:\models\soup_demo_mix\ct2_int8_fp16"),
+            "soup_demo_mix"
         );
     }
 }

@@ -4,9 +4,24 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import App from "../App";
-import { EVENT_ENGINE, EVENT_LEVEL, EVENT_STATE } from "../api/tauri";
-import { correctionDraft, formatEngineError, padBars } from "../lib/format";
-import { APP_VERSION, DEFAULT_SETTINGS, WAVEFORM_BAR_COUNT, type AppSettings, type HistoryItem } from "../types";
+import { EVENT_DOWNLOAD, EVENT_ENGINE, EVENT_LEVEL, EVENT_STATE } from "../api/tauri";
+import { dictionaries } from "../i18n";
+import {
+  correctionDraft,
+  formatEngineError,
+  formatSizeMb,
+  formatVram,
+  padBars,
+} from "../lib/format";
+import {
+  APP_VERSION,
+  DEFAULT_HUB_REPO_ID,
+  DEFAULT_SETTINGS,
+  WAVEFORM_BAR_COUNT,
+  type AppSettings,
+  type HistoryItem,
+  type HubModelCard,
+} from "../types";
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(),
@@ -21,6 +36,9 @@ type EventHandler = (event: { payload: unknown }) => void;
 const invokeMock = vi.mocked(invoke);
 const listenMock = vi.mocked(listen);
 
+const V6_PATH = "D:\\hf_cache\\exported\\v6\\v6-large-v3-pro";
+const V5_PATH = "D:\\hf_cache\\exported\\v5\\v5-turbo-fast";
+
 const historyItem: HistoryItem = {
   id: "hist-1",
   created_at: "2026-12-16T01:00:00.000Z",
@@ -28,17 +46,75 @@ const historyItem: HistoryItem = {
   edited_text: "",
   duration_ms: 4100,
   latency_ms: 410,
-  model: "exp07_dpo_grpo",
+  model: "v6-large-v3-pro",
   pasted: true,
   feedback_sent: false,
+  audio_file: "hist-1.wav",
 };
 
-function createState(options?: { engineRunning?: boolean; healthOk?: boolean }) {
-  const settings: AppSettings = { ...DEFAULT_SETTINGS };
+function hubCard(partial: Partial<HubModelCard> & Pick<HubModelCard, "id" | "display_name">): HubModelCard {
+  return {
+    tier: "pro",
+    base_model: "openai/whisper-large-v3",
+    decoder_layers: 32,
+    quantization: "int8_float16",
+    path_in_repo: "models/v6",
+    min_vram_gb: 3,
+    recommended_vram_gb: 6,
+    size_mb: 1484.2,
+    notes: "32-layer flagship",
+    files: [],
+    installed: false,
+    local_path: null,
+    recommended: false,
+    active: false,
+    ...partial,
+  };
+}
+
+function createState(options?: {
+  engineRunning?: boolean;
+  healthOk?: boolean;
+  shared?: boolean;
+  installed?: boolean;
+  modelPath?: string;
+}) {
+  const settings: AppSettings = {
+    ...DEFAULT_SETTINGS,
+    model_path: options?.modelPath ?? (options?.installed === false ? "" : V6_PATH),
+  };
   const history: HistoryItem[] = [{ ...historyItem }];
   let engineRunning = options?.engineRunning ?? false;
   let healthOk = options?.healthOk ?? false;
+  const shared = options?.shared ?? false;
+  const installed = options?.installed ?? true;
   const listeners: Record<string, EventHandler> = {};
+  let downloadGate: { resolve: (value: string) => void; reject: (reason?: unknown) => void } | null =
+    null;
+
+  const hubModels = (): HubModelCard[] => [
+    hubCard({
+      id: "v6-large-v3-pro",
+      display_name: "Whisper-CS v6 Large-v3 (pro)",
+      installed,
+      local_path: installed ? V6_PATH : null,
+      recommended: true,
+      active: settings.model_path === V6_PATH,
+    }),
+    hubCard({
+      id: "v5-turbo-fast",
+      display_name: "Whisper-CS v5 Turbo (fast)",
+      tier: "fast",
+      decoder_layers: 4,
+      size_mb: 781.1,
+      recommended_vram_gb: 4,
+      notes: "4-layer fast flagship",
+      installed,
+      local_path: installed ? V5_PATH : null,
+      recommended: false,
+      active: settings.model_path === V5_PATH,
+    }),
+  ];
 
   invokeMock.mockImplementation(async (cmd: string, args?: object) => {
     const payload = (args ?? {}) as Record<string, unknown>;
@@ -54,8 +130,13 @@ function createState(options?: { engineRunning?: boolean; healthOk?: boolean }) 
       case "clear_history":
         history.length = 0;
         return undefined;
-      case "delete_history_item":
+      case "delete_history_item": {
+        const index = history.findIndex((row) => row.id === payload.id);
+        if (index >= 0) {
+          history.splice(index, 1);
+        }
         return undefined;
+      }
       case "send_history_feedback": {
         const item = history.find((row) => row.id === payload.id);
         if (item) {
@@ -92,25 +173,80 @@ function createState(options?: { engineRunning?: boolean; healthOk?: boolean }) 
         return {
           models: [
             {
-              path: "D:\\hf_cache\\exported\\v2_4way\\exp07_dpo_grpo",
-              name: "exp07_dpo_grpo",
+              path: V6_PATH,
+              name: "v6-large-v3-pro",
+              tier: "pro",
+              size_mb: 1484.2,
               recommended: true,
             },
             {
-              path: "D:\\hf_cache\\exported\\v2_4way\\soup_dpo50_grpo50",
-              name: "soup_dpo50_grpo50",
+              path: V5_PATH,
+              name: "v5-turbo-fast",
+              tier: "fast",
+              size_mb: 781.1,
               recommended: false,
             },
           ],
-          repo_path: "D:\\VscodeProject\\Python\\Project\\whisper-cs-asr",
-          recommended_model: "D:\\hf_cache\\exported\\v2_4way\\exp07_dpo_grpo",
+          repo_path: DEFAULT_SETTINGS.repo_path,
+          recommended_model: V6_PATH,
         };
+      case "get_gpu_info":
+        return {
+          available: true,
+          name: "NVIDIA Test GPU",
+          vram_mb: 8188,
+          recommended_model_id: "v6-large-v3-pro",
+        };
+      case "fetch_model_hub":
+        return {
+          repo_id: DEFAULT_HUB_REPO_ID,
+          updated_at: "2026-12-25",
+          default_model: "v6-large-v3-pro",
+          mirrors: ["https://huggingface.co", "https://hf-mirror.com"],
+          models: hubModels(),
+          gpu: {
+            available: true,
+            name: "NVIDIA Test GPU",
+            vram_mb: 8188,
+            recommended_model_id: "v6-large-v3-pro",
+          },
+          offline_fallback: false,
+        };
+      case "download_hub_model":
+        return await new Promise<string>((resolve, reject) => {
+          downloadGate = { resolve, reject };
+        });
+      case "cancel_model_download":
+        downloadGate?.reject("Download cancelled");
+        downloadGate = null;
+        return undefined;
+      case "switch_voice_model": {
+        settings.model_path = String(payload.model_path ?? settings.model_path);
+        healthOk = true;
+        engineRunning = true;
+        return {
+          ok: true,
+          status: 200,
+          model: settings.model_path.includes("v5") ? "v5-turbo-fast" : "v6-large-v3-pro",
+          model_path: settings.model_path,
+          device: "cuda",
+          compute_type: "int8_float16",
+          vram_mb: 2048,
+          cold_start_sec: 1.1,
+          speaker_encoder: "cam++",
+          error: null,
+        };
+      }
+      case "sync_kora_asr_endpoint":
+        return "http://127.0.0.1:18000";
       case "get_voice_engine_status":
       case "stop_voice_engine":
         engineRunning = cmd === "get_voice_engine_status" ? engineRunning : false;
         return {
-          running: engineRunning,
-          pid: engineRunning ? 4242 : null,
+          running: engineRunning || (shared && healthOk),
+          managed_by_self: engineRunning && !shared,
+          shared_instance: shared && healthOk,
+          pid: engineRunning && !shared ? 4242 : null,
           model_path: settings.model_path || null,
           logs: engineRunning ? ["whisper-cs-asr listening on 18000"] : [],
           asr_mode: settings.asr_mode,
@@ -120,17 +256,30 @@ function createState(options?: { engineRunning?: boolean; healthOk?: boolean }) 
         healthOk = true;
         return {
           running: true,
+          managed_by_self: true,
+          shared_instance: false,
           pid: 4242,
           model_path: settings.model_path,
           logs: ["whisper-cs-asr listening on 18000"],
           asr_mode: settings.asr_mode,
         };
       case "check_asr_health":
-        return { ok: healthOk, status: healthOk ? 200 : 0, error: null };
+        return {
+          ok: healthOk,
+          status: healthOk ? 200 : 0,
+          model: healthOk ? (settings.model_path.includes("v5") ? "v5-turbo-fast" : "v6-large-v3-pro") : null,
+          model_path: healthOk ? settings.model_path : null,
+          device: healthOk ? "cuda" : null,
+          compute_type: healthOk ? "int8_float16" : null,
+          vram_mb: healthOk ? 2048 : null,
+          cold_start_sec: healthOk ? 1.2 : null,
+          speaker_encoder: healthOk ? "cam++" : null,
+          error: null,
+        };
       case "check_kora_glossary":
         return "Multi-UAV, MEC, MAPPO";
       case "pick_folder":
-        return "D:\\hf_cache\\exported\\v2_4way\\exp07_dpo_grpo";
+        return V6_PATH;
       case "copy_to_clipboard":
         return undefined;
       default:
@@ -176,6 +325,8 @@ describe("WhisperFlow Slice B", () => {
 
     const pill = await screen.findByTestId("whisperflow-pill");
     expect(pill).toBeInTheDocument();
+    expect(pill.className).toContain("w-[280px]");
+    expect(pill.className).toContain("h-[64px]");
     expect(document.documentElement).toHaveClass("pill-mode");
     expect(await screen.findByText("00:04")).toBeInTheDocument();
 
@@ -247,6 +398,17 @@ describe("WhisperFlow Slice B", () => {
     expect(await screen.findByText("mic denied")).toBeInTheDocument();
   });
 
+  it("cancels recording from the floating pill", async () => {
+    const user = userEvent.setup();
+    window.location.hash = "#pill";
+    render(<App />);
+    await screen.findByTestId("whisperflow-pill");
+    await user.click(screen.getByRole("button", { name: "取消" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("cancel_dictation");
+    });
+  });
+
   it("renders History, edits an item, and submits M4 feedback", async () => {
     const user = userEvent.setup();
     render(<App />);
@@ -259,6 +421,8 @@ describe("WhisperFlow Slice B", () => {
     expect(await screen.findByText("原始转写 Multi-UAV", { selector: "p" })).toBeInTheDocument();
     expect(screen.getByText(/410 ms/)).toBeInTheDocument();
     expect(screen.getByText("已粘贴")).toBeInTheDocument();
+    expect(screen.getByText("已缓存音频")).toBeInTheDocument();
+    expect(screen.getByText("v6-large-v3-pro")).toBeInTheDocument();
 
     const editor = await screen.findByLabelText("纠错文本");
     expect(editor).toHaveValue("原始转写 Multi-UAV");
@@ -275,12 +439,41 @@ describe("WhisperFlow Slice B", () => {
     expect(await screen.findByText("已回流 M4 ✓")).toBeInTheDocument();
   });
 
+  it("searches, copies, deletes, and clears history", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByText("原始转写 Multi-UAV", { selector: "p" });
+
+    await user.type(screen.getByLabelText("搜索听写记录…"), "no-such-clip");
+    expect(await screen.findByText("暂无听写记录")).toBeInTheDocument();
+    await user.clear(screen.getByLabelText("搜索听写记录…"));
+    expect(await screen.findByText("原始转写 Multi-UAV", { selector: "p" })).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "复制" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("copy_to_clipboard", {
+        text: "原始转写 Multi-UAV",
+      });
+    });
+
+    await user.click(screen.getByRole("button", { name: "删除" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("delete_history_item", { id: "hist-1" });
+    });
+    expect(await screen.findByText("暂无听写记录")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "清空历史" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("clear_history");
+    });
+  });
+
   it("updates hotkey and trigger mode, then previews the Kora glossary", async () => {
     const user = userEvent.setup();
     render(<App />);
     await screen.findByTestId("whisperflow-dashboard");
 
-    await user.click(screen.getByRole("tab", { name: "快捷键与注入" }));
+    await user.click(screen.getByRole("tab", { name: "快捷键与精度" }));
     await user.click(screen.getByRole("button", { name: "Ctrl+Shift+Space" }));
     await user.click(screen.getByRole("button", { name: "保存快捷键" }));
 
@@ -318,14 +511,65 @@ describe("WhisperFlow Slice B", () => {
     expect(await screen.findByText(/Multi-UAV, MEC, MAPPO/)).toBeInTheDocument();
   });
 
+  it("toggles dictation capability boosters", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("tab", { name: "快捷键与精度" }));
+
+    await user.selectOptions(screen.getByLabelText("识别语言"), "en");
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "update_settings",
+        expect.objectContaining({
+          settings: expect.objectContaining({ language: "en" }),
+        }),
+      );
+    });
+
+    await user.click(screen.getByRole("switch", { name: "词表规范拼写纠偏" }));
+    await user.click(screen.getByRole("switch", { name: "按应用场景自动注词" }));
+    await user.click(screen.getByRole("switch", { name: "M4 个人纠错热词" }));
+    await user.click(screen.getByRole("switch", { name: "保留本地音频供 M4 LoRA" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "update_settings",
+        expect.objectContaining({
+          settings: expect.objectContaining({ glossary_postprocess: false }),
+        }),
+      );
+      expect(invokeMock).toHaveBeenCalledWith(
+        "update_settings",
+        expect.objectContaining({
+          settings: expect.objectContaining({ app_aware_context: false }),
+        }),
+      );
+      expect(invokeMock).toHaveBeenCalledWith(
+        "update_settings",
+        expect.objectContaining({
+          settings: expect.objectContaining({ feedback_hotwords_enabled: false }),
+        }),
+      );
+      expect(invokeMock).toHaveBeenCalledWith(
+        "update_settings",
+        expect.objectContaining({
+          settings: expect.objectContaining({ retain_feedback_audio: false }),
+        }),
+      );
+    });
+  });
+
   it("shows discovered models and starts/stops the local voice engine", async () => {
     const user = userEvent.setup();
     render(<App />);
     await screen.findByTestId("whisperflow-dashboard");
 
     await user.click(screen.getByRole("tab", { name: "语音引擎" }));
-    expect(await screen.findByText("exp07_dpo_grpo")).toBeInTheDocument();
+    expect(await screen.findByText("Whisper-CS v6 Large-v3 (pro)")).toBeInTheDocument();
     expect(screen.getByText("推荐")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "本地 CT2 目录" }));
+    expect(await screen.findByText("v6-large-v3-pro")).toBeInTheDocument();
+    expect(screen.getByText("v5-turbo-fast")).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "启动语音引擎" }));
     await waitFor(() => {
@@ -338,6 +582,76 @@ describe("WhisperFlow Slice B", () => {
     });
   });
 
+  it("renders official hub cards, downloads with progress, and cancels", async () => {
+    const user = userEvent.setup();
+    const harness = createState({ installed: false, modelPath: "" });
+    render(<App />);
+    await user.click(await screen.findByRole("tab", { name: "语音引擎" }));
+    expect(await screen.findByText("还没有可用的语音模型")).toBeInTheDocument();
+    expect(screen.getByLabelText("下载镜像")).toBeInTheDocument();
+    expect(screen.getByText("Whisper-CS v6 Large-v3 (pro)")).toBeInTheDocument();
+    expect(screen.getByText("Pro 32D", { exact: false })).toBeInTheDocument();
+
+    await user.click(screen.getAllByRole("button", { name: /^下载/ })[0]!);
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("download_hub_model", {
+        model_id: "v6-large-v3-pro",
+      });
+    });
+    await waitFor(() => {
+      expect(harness.listeners[EVENT_DOWNLOAD]).toBeTypeOf("function");
+    });
+    act(() => {
+      harness.listeners[EVENT_DOWNLOAD]?.({
+        payload: {
+          model_id: "v6-large-v3-pro",
+          file_name: "model.bin",
+          file_index: 1,
+          file_count: 5,
+          downloaded_bytes: 50,
+          total_bytes: 100,
+          percent: 50,
+          mirror: "https://hf-mirror.com",
+          stage: "downloading",
+          message: null,
+        },
+      });
+    });
+    expect(await screen.findByText(/model.bin · 50%/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "取消下载" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("cancel_model_download");
+    });
+  });
+
+  it("hot-switches an installed hub model and refreshes telemetry", async () => {
+    const user = userEvent.setup();
+    createState({ engineRunning: true, healthOk: true, modelPath: V5_PATH });
+    render(<App />);
+    expect(await screen.findByText(/v5-turbo-fast · CUDA · 2.0 GB/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("tab", { name: "语音引擎" }));
+    await user.click(await screen.findByRole("button", { name: "切换模型" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("switch_voice_model", {
+        model_path: V6_PATH,
+        model_name: "Whisper-CS v6 Large-v3 (pro)",
+      });
+    });
+    expect(await screen.findByText(/v6-large-v3-pro · CUDA · 2.0 GB/)).toBeInTheDocument();
+  });
+
+  it("syncs the ASR endpoint to Kora for shared VRAM", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("tab", { name: "语音引擎" }));
+    await user.click(await screen.findByRole("button", { name: "同步给 Kora 共享显存" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("sync_kora_asr_endpoint");
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent("已同步给 Kora");
+  });
+
   it("toggles zh-CN and English copy from the language switcher", async () => {
     const user = userEvent.setup();
     render(<App />);
@@ -345,12 +659,12 @@ describe("WhisperFlow Slice B", () => {
 
     await user.click(screen.getByRole("button", { name: "EN" }));
     expect(await screen.findByRole("tab", { name: "History" })).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: "Hotkeys & Paste" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Hotkeys & Accuracy" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Start Dictation" })).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "中" }));
     expect(await screen.findByRole("tab", { name: "听写历史" })).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: "快捷键与注入" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "快捷键与精度" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "开始/停止听写" })).toBeInTheDocument();
   });
 
@@ -369,6 +683,7 @@ describe("WhisperFlow Slice B", () => {
       expect(invokeMock).toHaveBeenCalledWith("start_voice_engine");
     });
     expect(await screen.findByText("语音引擎已就绪")).toBeInTheDocument();
+    expect(await screen.findByText(/v6-large-v3-pro · CUDA · 2.0 GB/)).toBeInTheDocument();
 
     await user.click(screen.getByRole("tab", { name: "语音引擎" }));
     const autoStart = screen.getByRole("switch", {
@@ -397,6 +712,13 @@ describe("WhisperFlow Slice B", () => {
     harness.setHealthOk(true);
     harness.listeners[EVENT_ENGINE]?.({ payload: { running: true } });
     expect(await screen.findByText("语音引擎已就绪")).toBeInTheDocument();
+  });
+
+  it("shows GPU telemetry and the shared-instance badge", async () => {
+    createState({ engineRunning: true, healthOk: true, shared: true });
+    render(<App />);
+    expect(await screen.findByText(/v6-large-v3-pro · CUDA · 2.0 GB/)).toBeInTheDocument();
+    expect(screen.getByText("复用本机已有实例")).toBeInTheDocument();
   });
 
   it("formats raw transcribe connection errors for the user", async () => {
@@ -470,7 +792,7 @@ describe("WhisperFlow Slice B", () => {
       return previous?.(cmd, args as never);
     });
     render(<App />);
-    await user.click(await screen.findByRole("tab", { name: "快捷键与注入" }));
+    await user.click(await screen.findByRole("tab", { name: "快捷键与精度" }));
     await user.click(screen.getByRole("button", { name: "测试拉取热词" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Kora 在线，但词表为空");
 
@@ -504,5 +826,18 @@ describe("format helpers", () => {
     expect(
       correctionDraft({ text: "原始转写", edited_text: "" }, "草稿"),
     ).toBe("草稿");
+  });
+
+  it("formats VRAM and model sizes", () => {
+    expect(formatVram(2048)).toBe("2.0 GB");
+    expect(formatVram(781)).toBe("781 MB");
+    expect(formatSizeMb(1484.2)).toBe("1.4 GB");
+    expect(formatSizeMb(781.1)).toBe("781 MB");
+  });
+});
+
+describe("i18n hygiene", () => {
+  it("keeps zh-CN and en keys in parity", () => {
+    expect(Object.keys(dictionaries.en).sort()).toEqual(Object.keys(dictionaries["zh-CN"]).sort());
   });
 });
