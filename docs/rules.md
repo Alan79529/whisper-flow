@@ -11,7 +11,7 @@ Applies to all human contributors and AI agents working in `whisper-flow` (refer
 4. **Shared-Instance Coexistence**: Before spawning a managed engine, probe `/health`. If a healthy local `whisper-cs-asr` server is already listening on the target port, attach and reuse it without spawning a duplicate, and NEVER kill it when WhisperFlow exits.
 
 ## 2. Native Desktop & UX Discipline
-5. **Non-Focus-Stealing Floating Pill**: The `#pill` window (`280 × 64`, transparent, frameless, bottom-center, minimal waveform) MUST NOT steal focus from the user's foreground editor/chat window. Auto-hide cleanly after `done` (`~1.8 s`) or `error` (`~2.8 s`).
+5. **Single-Window Apple HIG Dynamic Island (Zero Focus Stealing)**: The sole `island` window (transparent, frameless, `alwaysOnTop`, `skipTaskbar`, top/bottom center dockable) MUST keep `set_focusable(false)` and tight physical bounds in `idle` (`180×56` / `156×36` capsule), `active` (`344×76` / `320×56`), and `toast` (`344×76` / `320×56`) modes so foreground editors never lose focus and transparent margins never block desktop clicks. Enable focus ONLY in `expanded` (`404×468` / `380×440`) drawer mode, auto-collapse on blur or `Esc` (returning focus cleanly), and serialize all native window ops via `run_on_main_thread` without holding locks across Win32 calls. Return from `done` toast (`~1.5 s`) or `error` toast (`~2.6 s`) gracefully to `idle`.
 6. **Auto-Start, Lazy-Wake & Hot-Switch Reliability**:
    - Default `auto_start_engine = true` with backwards-compatible `#[serde(default)]` settings upgrades.
    - If the user starts dictating while the managed engine is cold/stopped, automatically wake the engine and wait for `/health` before uploading the recorded WAV — never drop the user's first recording.
@@ -20,11 +20,11 @@ Applies to all human contributors and AI agents working in `whisper-flow` (refer
    - Enforce a strict `<= 220` token budget when combining custom prompt, Kora glossary, and M4 feedback hotwords.
    - Respect App-Aware context (`app_aware_context`): suppress technical glossary injection in casual chat apps to prevent over-biasing, while keeping full glossary + Step A spelling normalization in technical apps.
 8. **Human-Friendly Bilingual Copy & Errors**:
-   - Full `zh-CN` (default) and `en` coverage across both Pill and Dashboard with zero unused i18n keys.
+   - Full `zh-CN` (default) and `en` coverage across all 4 Dynamic Island states and drawer panels with zero unused i18n keys (enforced by automated Vitest ratchet).
    - Never expose raw `reqwest` URL errors or raw stack traces in the UI; map connect/timeout/429/503/download/SHA256 failures to actionable localized text.
    - Display readable model names (`v6-large-v3-pro`, `v5-turbo-fast`, `exp13_v6_large_v3_grpo`), never generic `ct2_int8_fp16` leaf directory names or Windows `\\?\` verbatim prefixes, and never hardcode a specific GPU model name in UI copy.
 9. **Safe Clipboard & Auto-Paste**: Always back up existing clipboard content before writing the transcript, allow a brief settle delay before simulating `Ctrl+V`, and optionally restore the original clipboard afterwards.
-10. **Tray Lifecycle & Zero Orphan GPU Processes**: Closing the `main` window hides it to the Windows System Tray; quitting via Tray / `RunEvent::Exit` MUST terminate any WhisperFlow-owned engine process tree (`taskkill /PID <pid> /T /F` on Windows) so GPU VRAM is freed immediately.
+10. **Tray Lifecycle & Zero Orphan GPU Processes**: Closing the `island` window collapses back to the quiet Idle capsule; Tray left-click toggles `expanded` ↔ `idle` (blocked during active recording); quitting via Tray / `RunEvent::Exit` MUST terminate any WhisperFlow-owned engine process tree (`taskkill /PID <pid> /T /F` on Windows) so GPU VRAM is freed immediately.
 
 ## 3. Tauri v2 Contract & Code Quality
 11. **Rust Safety & Lint Gate**: Keep `#![forbid(unsafe_code)]` in `src-tauri/src/lib.rs`. Every commit must pass `cargo test` and `cargo clippy --all-targets -- -D warnings` with 0 warnings.

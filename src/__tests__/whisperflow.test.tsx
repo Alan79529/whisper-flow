@@ -1,9 +1,10 @@
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import App from "../App";
+import * as tauriApi from "../api/tauri";
 import {
   EVENT_DOWNLOAD,
   EVENT_ENGINE,
@@ -783,5 +784,133 @@ describe("WhisperFlow Apple HIG Dynamic Island", () => {
         }),
       );
     });
+  });
+
+  it("initiates native drag beyond 6px on Idle capsule without expanding drawer", async () => {
+    const dragSpy = vi
+      .spyOn(tauriApi, "startIslandDragging")
+      .mockResolvedValue(undefined);
+    createHarness({ engineRunning: true, healthOk: true, islandMode: "idle" });
+    render(<App />);
+
+    const capsule = await screen.findByTestId("island-idle-capsule");
+    fireEvent.pointerDown(capsule, { button: 0, clientX: 50, clientY: 18, pointerId: 1 });
+    fireEvent.pointerMove(capsule, { clientX: 52, clientY: 19, pointerId: 1 });
+    expect(dragSpy).not.toHaveBeenCalled();
+
+    fireEvent.pointerMove(capsule, { clientX: 70, clientY: 45, pointerId: 1 });
+    expect(dragSpy).toHaveBeenCalledTimes(1);
+    fireEvent.pointerUp(capsule, { clientX: 70, clientY: 45, pointerId: 1 });
+    fireEvent.click(capsule);
+
+    expect(invokeMock).not.toHaveBeenCalledWith("set_island_mode", {
+      mode: "expanded",
+      immediate: true,
+    });
+    dragSpy.mockRestore();
+  });
+
+  it("selects and deletes speaker profiles and surfaces friendly errors", async () => {
+    const user = userEvent.setup();
+    createHarness({ engineRunning: true, healthOk: true, islandMode: "expanded" });
+    render(<App />);
+
+    await user.click(await screen.findByRole("button", { name: "owner" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "update_settings",
+        expect.objectContaining({
+          settings: expect.objectContaining({ speaker_profile: "owner" }),
+        }),
+      );
+    });
+
+    await user.click(screen.getByRole("button", { name: "删除 owner" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("delete_speaker_profile", { name: "owner" });
+    });
+  });
+
+  it("filters and deletes single history items and shows repaste/M4 error banners", async () => {
+    const user = userEvent.setup();
+    createHarness({ engineRunning: true, healthOk: true, islandMode: "expanded" });
+    const baseImpl = invokeMock.getMockImplementation();
+    invokeMock.mockImplementation(async (cmd: string, args?: object) => {
+      if (cmd === "repaste_history_text") {
+        throw "正在听写中，请先结束后再重新粘贴";
+      }
+      return baseImpl?.(cmd, args as never);
+    });
+    render(<App />);
+
+    await user.click(await screen.findByRole("tab", { name: "历史" }));
+    const search = await screen.findByLabelText("搜索听写记录…");
+    await user.type(search, "no-match-xyz");
+    expect(await screen.findByText("暂无听写记录")).toBeInTheDocument();
+    await user.clear(search);
+
+    await user.click(screen.getByRole("button", { name: "重贴" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("正在听写中");
+
+    await user.click(screen.getByText(/原始转写 Multi-UAV/));
+    await user.click(screen.getByRole("button", { name: "删除" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("delete_history_item", { id: "hist-1" });
+    });
+  });
+
+  it("handles Kora empty/offline glossary and local model folder browse in Settings", async () => {
+    const user = userEvent.setup();
+    createHarness({ engineRunning: true, healthOk: true, islandMode: "expanded" });
+    const baseImpl = invokeMock.getMockImplementation();
+    let koraMode: "empty" | "offline" = "empty";
+    invokeMock.mockImplementation(async (cmd: string, args?: object) => {
+      if (cmd === "check_kora_glossary") {
+        if (koraMode === "empty") return "";
+        throw "无法连接 Kora，请确认知识库服务已启动";
+      }
+      return baseImpl?.(cmd, args as never);
+    });
+    render(<App />);
+
+    await user.click(await screen.findByRole("tab", { name: "设置" }));
+    await user.click(screen.getByText("识别与热词增强"));
+    await user.click(screen.getByRole("button", { name: "测试拉取热词" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Kora 在线，但词表为空");
+
+    koraMode = "offline";
+    await user.click(screen.getByRole("button", { name: "测试拉取热词" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("无法连接 Kora");
+
+    await user.click(screen.getByText("模型目录与高级配置"));
+    await user.click(screen.getByRole("button", { name: "浏览模型目录" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("pick_folder");
+      expect(invokeMock).toHaveBeenCalledWith("switch_voice_model", {
+        model_path: V6_PATH,
+        model_name: null,
+      });
+    });
+  });
+
+  it("ratchets zero unused i18n keys across active source files", () => {
+    const rawSources = import.meta.glob("../**/*.{ts,tsx}", {
+      query: "?raw",
+      import: "default",
+      eager: true,
+    }) as Record<string, string>;
+    const corpus = Object.entries(rawSources)
+      .filter(
+        ([file]) =>
+          !file.includes("/__tests__/") &&
+          !file.includes("/test/") &&
+          !file.endsWith("/i18n.ts"),
+      )
+      .map(([, content]) => content)
+      .join("\n");
+    const unused = Object.keys(dictionaries["zh-CN"]).filter(
+      (key) => !new RegExp(`(?:tx\\(|t\\([^,]+,\\s*)"${key}"`).test(corpus),
+    );
+    expect(unused).toEqual([]);
   });
 });

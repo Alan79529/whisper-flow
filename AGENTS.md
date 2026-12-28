@@ -15,17 +15,17 @@ WhisperFlow is a lean, standalone **Windows Superwhisper-style Global Hotkey Flo
 - `src-tauri/src/context.rs` — Zero-`unsafe` foreground app classification (`Tech` / `Chat` / `General`) & `<= 220`-token prompt/hotwords budgeter
 - `src-tauri/src/engine.rs` — Managed/shared `whisper-cs-asr` process manager, rich `/health` telemetry, in-place `POST /v1/models/switch`, Kora glossary & `/v1/asr/config` sync, `/v1/audio/transcriptions` & multipart `/v1/feedback` HTTP client
 - `src-tauri/src/config.rs` — Atomic JSON settings, 100-item history, and bounded 30-clip local feedback audio cache under `%LOCALAPPDATA%\WhisperFlow`
-- `src-tauri/src/lib.rs` — Tauri 2 commands, system tray, global shortcut (`Toggle` / `Push-to-Talk`), non-focus-stealing floating pill lifecycle
-- `src/components/FloatingPill.tsx` — Minimal transparent 280×64 Dynamic-Island waveform capsule (`index.html#pill`)
-- `src/components/Dashboard.tsx` + modular panels (`StatusHeader`, `ModelHubPanel`, `HubCatalog`, `ManagedEngineSettings`, `DictationSettingsPanel`, `HistoryPanel`) — Bilingual (`zh-CN` / `en`) control surface
+- `src-tauri/src/lib.rs` — Tauri 2 commands, system tray, global shortcut (`Toggle` / `Push-to-Talk`), single-window Dynamic Island lifecycle (`idle` / `active` / `toast` / `expanded`), debounced dock snap, speaker quick-enroll & history re-paste
+- `src/components/DynamicIsland.tsx` — Apple HIG 4-state obsidian frosted Dynamic Island (`156×36` Idle, `320×56` Active/Toast, `380×440` Expanded Drawer)
+- `src/components/island/` (`IslandVoicePanel`, `IslandHistoryPanel`, `IslandSettingsPanel`) — Bilingual (`zh-CN` / `en`) dual-flagship (`v6 Pro` / `v5 Fast`), voiceprint, history, and folded settings panels
 
 ## Core Non-Negotiable Guardrails (Summary of `docs/rules.md`)
 - **Zero Unsafe Rust**: Keep `#![forbid(unsafe_code)]` in `src-tauri/src/lib.rs` and 0 `clippy -D warnings`.
-- **Never Steal Cursor Focus**: The `#pill` overlay window must stay `focus: false`, `alwaysOnTop: true`, `skipTaskbar: true`, and must never call `set_focus()`.
+- **Never Steal Cursor Focus**: The single `island` window must stay `focusable: false` in `idle` / `active` / `toast` modes with tight physical bounds (zero oversized transparent click-blocker), enable focus ONLY in user-triggered `expanded` drawer mode, and cleanly return focus on collapse (`Esc`, outside blur, or dictation start).
 - **Zero-Friction Engine Wake & Shared-Instance Safety**: Reuse an already-running local `whisper-cs-asr` server (never spawn duplicates or kill externally owned instances on exit); lazily auto-wake managed engine during dictation so the first recording is never dropped.
 - **Safe Proxy Boundaries**: Loopback HTTP (`127.0.0.1`) MUST call `.no_proxy()`; external HF/mirror downloads respect system proxy and fall back cleanly to `hf-mirror.com`.
 - **No Raw Developer Errors**: Translate all network/HTTP/download errors into friendly localized Chinese/English messages in the UI.
-- **Clean Shutdown**: Closing `main` hides to System Tray; exiting (`RunEvent::Exit`) terminates only WhisperFlow-owned child processes cleanly (no VRAM leaks).
+- **Clean Shutdown**: Closing `island` collapses to the quiet Idle capsule; exiting via System Tray (`RunEvent::Exit`) terminates only WhisperFlow-owned child processes cleanly (no VRAM leaks).
 
 ## Verification Commands
 ```powershell
