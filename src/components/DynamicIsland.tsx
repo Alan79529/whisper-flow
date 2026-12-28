@@ -27,7 +27,6 @@ import {
   onLocale,
   onState,
   setIslandMode,
-  snapIslandDock,
   startIslandDragging,
   toggleDictation,
   updateSettings,
@@ -116,7 +115,8 @@ export function DynamicIsland() {
   const persist = useCallback(
     async (partial: Partial<AppSettings>) => {
       const run = persistChain.current.then(async () => {
-        const next = { ...settingsRef.current, ...partial };
+        const latest = await getSettings();
+        const next = { ...latest, ...partial };
         try {
           const saved = await updateSettings(next);
           settingsRef.current = saved;
@@ -285,27 +285,6 @@ export function DynamicIsland() {
     return () => window.clearInterval(id);
   }, [snap.state, snap.elapsed_ms]);
 
-  // Escape collapses the expanded drawer smoothly
-  useEffect(() => {
-    if (islandMode !== "expanded") {
-      return undefined;
-    }
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        collapseDrawer();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [collapseDrawer, islandMode]);
-
-  const elapsedMs =
-    snap.state === "recording" && originRef.current !== null
-      ? Math.max(snap.elapsed_ms, Date.now() - originRef.current)
-      : snap.elapsed_ms;
-  void tick;
-
   const visualMode: IslandMode = useMemo(() => {
     if (snap.state === "recording" || snap.state === "transcribing") {
       return "active";
@@ -318,6 +297,27 @@ export function DynamicIsland() {
     }
     return "idle";
   }, [islandMode, snap.state]);
+
+  // Escape collapses ONLY when the Expanded Drawer is actually active
+  useEffect(() => {
+    if (visualMode !== "expanded") {
+      return undefined;
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        collapseDrawer();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [collapseDrawer, visualMode]);
+
+  const elapsedMs =
+    snap.state === "recording" && originRef.current !== null
+      ? Math.max(snap.elapsed_ms, Date.now() - originRef.current)
+      : snap.elapsed_ms;
+  void tick;
 
   const tierBadge = useMemo(() => flagshipTierBadge(health, settings), [health, settings]);
   const activeSpeaker = settings.speaker_profile.trim();
@@ -358,6 +358,12 @@ export function DynamicIsland() {
     }
     pointerStartRef.current = { x: event.clientX, y: event.clientY };
     draggingRef.current = false;
+    suppressClickRef.current = false;
+    try {
+      event.currentTarget.setPointerCapture?.(event.pointerId);
+    } catch {
+      // Ignore in synthetic test environments
+    }
   };
 
   const handleIdlePointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
@@ -372,28 +378,29 @@ export function DynamicIsland() {
     draggingRef.current = true;
     suppressClickRef.current = true;
     pointerStartRef.current = null;
-    void (async () => {
-      await startIslandDragging();
-      try {
-        const layout = await snapIslandDock();
-        setDock(layout.dock === "bottom" ? "bottom" : "top");
-      } catch {
-        // Ignore if window unavailable in test environments
-      } finally {
-        draggingRef.current = false;
-        window.setTimeout(() => {
-          suppressClickRef.current = false;
-        }, 120);
-      }
-    })();
+    try {
+      event.currentTarget.releasePointerCapture?.(event.pointerId);
+    } catch {
+      // Ignore in synthetic test environments
+    }
+    // Native Win32 drag runs asynchronously; Rust WindowEvent::Moved debounces and snaps dock on release.
+    void startIslandDragging().finally(() => {
+      draggingRef.current = false;
+    });
   };
 
-  const handleIdlePointerUp = () => {
+  const handleIdlePointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
     pointerStartRef.current = null;
+    try {
+      event.currentTarget.releasePointerCapture?.(event.pointerId);
+    } catch {
+      // Ignore in synthetic test environments
+    }
   };
 
   const handleIdleClick = () => {
     if (suppressClickRef.current || draggingRef.current) {
+      suppressClickRef.current = false;
       return;
     }
     expandDrawer();
@@ -424,6 +431,7 @@ export function DynamicIsland() {
             onPointerDown={handleIdlePointerDown}
             onPointerMove={handleIdlePointerMove}
             onPointerUp={handleIdlePointerUp}
+            onPointerCancel={handleIdlePointerUp}
             onClick={handleIdleClick}
             onKeyDown={(event) => {
               if (event.key === "Enter" || event.key === " ") {
@@ -699,6 +707,7 @@ export function DynamicIsland() {
                   hub={hub}
                   progress={progress}
                   speakers={speakers}
+                  bars={bars}
                   locale={locale}
                   switching={switching}
                   onPersist={persist}

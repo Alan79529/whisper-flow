@@ -33,6 +33,7 @@ const ISLAND_TOP_MARGIN: f64 = 6.0;
 const ISLAND_BOTTOM_MARGIN: f64 = 6.0;
 const EXPAND_BLUR_GRACE: Duration = Duration::from_millis(250);
 const COLLAPSE_SHRINK_DELAY: Duration = Duration::from_millis(200);
+const DRAG_SNAP_DEBOUNCE: Duration = Duration::from_millis(260);
 
 struct EngineStartGate(tokio::sync::Mutex<()>);
 
@@ -53,6 +54,8 @@ pub struct AppState {
     active_context: Mutex<context::ForegroundContext>,
     island_ctrl: Mutex<IslandController>,
     island_gen: AtomicU64,
+    drag_snap_gen: AtomicU64,
+    island_placing: AtomicBool,
     dialog_open: AtomicBool,
     enrolling_speaker: AtomicBool,
 }
@@ -100,6 +103,8 @@ impl AppState {
             active_context: Mutex::new(context::ForegroundContext::default()),
             island_ctrl: Mutex::new(IslandController::default()),
             island_gen: AtomicU64::new(0),
+            drag_snap_gen: AtomicU64::new(0),
+            island_placing: AtomicBool::new(false),
             dialog_open: AtomicBool::new(false),
             enrolling_speaker: AtomicBool::new(false),
         }
@@ -457,7 +462,13 @@ fn logical_work_area(monitor: &tauri::Monitor) -> (f64, f64, f64, f64) {
     )
 }
 
-fn place_island_window(window: &WebviewWindow, mode: IslandMode, dock: &str) {
+fn place_island_window(app: &AppHandle, window: &WebviewWindow, mode: IslandMode, dock: &str) {
+    let state = app.state::<AppState>();
+    state.drag_snap_gen.fetch_add(1, Ordering::SeqCst);
+    state.island_placing.store(true, Ordering::SeqCst);
+    let _guard = FlagGuard {
+        flag: &state.island_placing,
+    };
     let (win_w, win_h) = island_window_size(mode);
     let _ = window.set_size(LogicalSize::new(win_w, win_h));
     if let Some(monitor) = island_monitor(window) {
@@ -498,7 +509,7 @@ fn apply_island_mode(app: &AppHandle, target: IslandMode, immediate_shrink: bool
             return;
         };
         if target == IslandMode::Expanded {
-            place_island_window(&window, target, &dock_ui);
+            place_island_window(&app_ui, &window, target, &dock_ui);
             let _ = window.set_focusable(true);
             let _ = window.show();
             let _ = window.set_focus();
@@ -508,7 +519,7 @@ fn apply_island_mode(app: &AppHandle, target: IslandMode, immediate_shrink: bool
                 if was_expanded && window.is_focused().unwrap_or(false) {
                     let _ = window.hide();
                 }
-                place_island_window(&window, target, &dock_ui);
+                place_island_window(&app_ui, &window, target, &dock_ui);
                 let _ = window.show();
             }
         }
@@ -532,7 +543,7 @@ fn apply_island_mode(app: &AppHandle, target: IslandMode, immediate_shrink: bool
                     if window.is_focused().unwrap_or(false) {
                         let _ = window.hide();
                     }
-                    place_island_window(&window, mode, &dock);
+                    place_island_window(&app_ui, &window, mode, &dock);
                     let _ = window.show();
                 }
             });
@@ -571,7 +582,12 @@ fn collapse_island_if_needed(app: &AppHandle, target: IslandMode, immediate: boo
 }
 
 fn toggle_island_expanded(app: &AppHandle) {
-    let next = if lock(&app.state::<AppState>().island_ctrl).mode == IslandMode::Expanded {
+    let state = app.state::<AppState>();
+    let phase = lock(&state.snapshot).state.clone();
+    if !can_repaste_in_phase(&phase) {
+        return;
+    }
+    let next = if lock(&state.island_ctrl).mode == IslandMode::Expanded {
         IslandMode::Idle
     } else {
         IslandMode::Expanded
@@ -635,7 +651,19 @@ fn start_recording(app: &AppHandle, from_ui: bool) {
         apply_island_mode(app, IslandMode::Active, true);
     } else {
         apply_island_mode(app, IslandMode::Active, true);
-        *lock(&state.active_context) = context::detect_foreground_context();
+        let app_ctx = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(160)).await;
+            if !session_is_current(&app_ctx, session) {
+                return;
+            }
+            let ctx = tauri::async_runtime::spawn_blocking(context::detect_foreground_context)
+                .await
+                .unwrap_or_default();
+            if session_is_current(&app_ctx, session) {
+                *lock(&app_ctx.state::<AppState>().active_context) = ctx;
+            }
+        });
     }
     let _ = app.emit(STATE_EVENT, lock(&state.snapshot).clone());
     start_elapsed_ticker(app, session);
@@ -1222,10 +1250,9 @@ fn get_dictation_state(state: State<AppState>) -> StateSnapshot {
 
 #[tauri::command]
 fn toggle_dictation(app: AppHandle) -> StateSnapshot {
-    let island_focused = island_window(&app)
-        .and_then(|window| window.is_focused().ok())
-        .unwrap_or(false);
-    toggle_recording(&app, island_focused);
+    // Dynamic Island collapses and returns foreground focus to the user's app before
+    // transcription completes, so UI-triggered dictation auto-pastes seamlessly.
+    toggle_recording(&app, false);
     live_snapshot(&app.state::<AppState>())
 }
 
@@ -1766,14 +1793,36 @@ fn intercept_island_events(window: &Window, event: &WindowEvent) {
             let should_collapse = {
                 let state = app.state::<AppState>();
                 let ctrl = lock(&state.island_ctrl);
-                ctrl.should_collapse_on_blur(
-                    state.dialog_open.load(Ordering::SeqCst),
-                    Instant::now(),
-                )
+                let busy = state.dialog_open.load(Ordering::SeqCst)
+                    || state.enrolling_speaker.load(Ordering::SeqCst);
+                ctrl.should_collapse_on_blur(busy, Instant::now())
             };
             if should_collapse {
                 apply_island_mode(app, IslandMode::Idle, false);
             }
+        }
+        WindowEvent::Moved(_) => {
+            let app = window.app_handle();
+            let state = app.state::<AppState>();
+            if state.island_placing.load(Ordering::SeqCst) {
+                return;
+            }
+            if lock(&state.island_ctrl).mode != IslandMode::Idle {
+                return;
+            }
+            let gen = state.drag_snap_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            let app_snap = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(DRAG_SNAP_DEBOUNCE).await;
+                let state = app_snap.state::<AppState>();
+                if state.drag_snap_gen.load(Ordering::SeqCst) != gen {
+                    return;
+                }
+                if lock(&state.island_ctrl).mode != IslandMode::Idle {
+                    return;
+                }
+                let _ = snap_island_dock(app_snap.clone(), None);
+            });
         }
         _ => {}
     }

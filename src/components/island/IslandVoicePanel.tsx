@@ -57,6 +57,7 @@ export function IslandVoicePanel({
   hub,
   progress,
   speakers,
+  bars,
   locale,
   switching,
   onPersist,
@@ -75,6 +76,7 @@ export function IslandVoicePanel({
   hub: ModelHubSnapshot;
   progress: DownloadProgress | null;
   speakers: SpeakerProfile[];
+  bars: number[];
   locale: Locale;
   switching: boolean;
   onPersist: (partial: Partial<AppSettings>) => Promise<AppSettings>;
@@ -458,6 +460,17 @@ export function IslandVoicePanel({
                 )}
               </button>
             </div>
+            {enrolling ? (
+              <div className="mt-2 flex h-4 items-center justify-center gap-[3px]">
+                {bars.slice(0, 12).map((value, index) => (
+                  <span
+                    key={index}
+                    className="wf-bar w-[3px] rounded-full bg-indigo-300/90"
+                    style={{ height: `${Math.max(22, Math.min(100, value * 100))}%` }}
+                  />
+                ))}
+              </div>
+            ) : null}
           </div>
         ) : null}
       </div>

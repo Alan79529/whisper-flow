@@ -726,4 +726,62 @@ describe("WhisperFlow Apple HIG Dynamic Island", () => {
     });
     expect(await screen.findAllByText("已就绪")).not.toHaveLength(0);
   });
+
+  it("ignores Escape during active recording even before island-mode updates", async () => {
+    const user = userEvent.setup();
+    const harness = createHarness({
+      engineRunning: true,
+      healthOk: true,
+      islandMode: "expanded",
+    });
+    render(<App />);
+
+    await screen.findByTestId("island-expanded-drawer");
+    act(() => {
+      harness.listeners[EVENT_STATE]?.({
+        payload: {
+          state: "recording",
+          text: "",
+          error: null,
+          elapsed_ms: 1000,
+          pasted: false,
+        },
+      });
+    });
+    expect(screen.getByTestId("whisperflow-island")).toHaveAttribute("data-mode", "active");
+    invokeMock.mockClear();
+
+    await user.keyboard("{Escape}");
+    expect(invokeMock).not.toHaveBeenCalledWith("set_island_mode", expect.anything());
+  });
+
+  it("merges latest backend settings before update_settings so Rust-side dock/speaker updates are never clobbered", async () => {
+    const user = userEvent.setup();
+    const harness = createHarness({
+      engineRunning: true,
+      healthOk: true,
+      islandMode: "expanded",
+      dock: "top",
+    });
+    render(<App />);
+    await screen.findByTestId("island-expanded-drawer");
+
+    // Simulate Rust-side snap_island_dock & speaker enrollment mutating persisted settings directly
+    harness.settings.island_dock = "bottom";
+    harness.settings.speaker_profile = "owner";
+
+    await user.click(screen.getByRole("switch", { name: "频谱降噪" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "update_settings",
+        expect.objectContaining({
+          settings: expect.objectContaining({
+            denoise: "none",
+            island_dock: "bottom",
+            speaker_profile: "owner",
+          }),
+        }),
+      );
+    });
+  });
 });
