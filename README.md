@@ -1,6 +1,6 @@
 # WhisperFlow
 
-Lightweight desktop dictation companion for **[whisper-cs-asr](https://huggingface.co/xiaoli1234/whisper-cs-asr)** (Chinese–English code-switching ASR). Press a global hotkey, speak, and WhisperFlow transcribes locally on your GPU and pastes cleanly at the active cursor — with a minimal `280×64` Dynamic-Island waveform pill, Official Model Hub downloader, in-place GPU model hot-switching, App-Aware glossary budgeting, and optional Kora coexistence.
+Lightweight desktop dictation companion for **[whisper-cs-asr](https://huggingface.co/xiaoli1234/whisper-cs-asr)** (Chinese–English code-switching ASR). Press a global hotkey, speak, and WhisperFlow transcribes locally on your GPU and pastes cleanly at the active cursor — anchored in a single Apple HIG **4-state Dynamic Island** (`156×36` Idle / `320×56` Active & Toast / `380×440` Expanded Drawer), with dual-flagship hot-switching, voiceprint quick enrollment, App-Aware glossary budgeting, and optional Kora coexistence.
 
 WhisperFlow 是开源中英混说语音模型 **`whisper-cs-asr` v6.0** 的轻量桌面伴侣应用：全局快捷键录音、本地 GPU 推理、自动粘贴到当前光标；提供官方模型中心（Hugging Face + 国内 `hf-mirror.com` 自动回退与 SHA256 校验）、单卡无峰值显存热切换、前台应用感知词表、Kora 共享显存联动与 M4 纠错飞轮。
 
@@ -24,7 +24,7 @@ WhisperFlow automatically probes your local GPU VRAM on launch, recommends the m
 
 ## Core Capabilities 核心能力
 
-- **Global Hotkey + Minimal `280×64` Pill**: Default `Alt+Space`, supports **Toggle** or **Push-to-Talk**, non-focus-stealing waveform capsule, auto-paste with clipboard backup & restore.
+- **Global Hotkey + Apple HIG 4-State Dynamic Island**: Default `Alt+Space`, supports **Toggle** or **Push-to-Talk**, non-focus-stealing `156×36` Idle / `320×56` Active & Done Toast capsule (tight physical window `180×56` / `344×76`, drag-to-snap top/bottom center), `380×440` Expanded Drawer (`404×468`), and auto-paste with clipboard backup & restore.
 - **In-Place Model Hot-Switching (`POST /v1/models/switch`)**: Safely frees old GPU VRAM before loading new weights under a single-GPU lock — no double-VRAM spike on 8 GB GPUs.
 - **App-Aware Context & `<= 220` Token Budget**: Automatically injects Kora glossary + M4 personal hotwords + custom prompt in technical apps (Cursor, VS Code, Terminal, Kora), and suppresses technical glossary bias in casual chat apps (WeChat, QQ, etc.).
 - **Step A Zero-Hallucination Spelling Repair**: Per-request `glossary_postprocess` toggle for deterministic technical term casing/spelling normalization with 0% distractor insertion.

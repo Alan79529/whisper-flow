@@ -813,6 +813,14 @@ describe("WhisperFlow Apple HIG Dynamic Island", () => {
   it("selects and deletes speaker profiles and surfaces friendly errors", async () => {
     const user = userEvent.setup();
     createHarness({ engineRunning: true, healthOk: true, islandMode: "expanded" });
+    const baseImpl = invokeMock.getMockImplementation();
+    let failDelete = false;
+    invokeMock.mockImplementation(async (cmd: string, args?: object) => {
+      if (cmd === "delete_speaker_profile" && failDelete) {
+        throw "删除说话人档案失败，请稍后重试";
+      }
+      return baseImpl?.(cmd, args as never);
+    });
     render(<App />);
 
     await user.click(await screen.findByRole("button", { name: "owner" }));
@@ -825,6 +833,11 @@ describe("WhisperFlow Apple HIG Dynamic Island", () => {
       );
     });
 
+    failDelete = true;
+    await user.click(screen.getByRole("button", { name: "删除 owner" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("删除说话人档案失败");
+
+    failDelete = false;
     await user.click(screen.getByRole("button", { name: "删除 owner" }));
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("delete_speaker_profile", { name: "owner" });
@@ -838,6 +851,9 @@ describe("WhisperFlow Apple HIG Dynamic Island", () => {
     invokeMock.mockImplementation(async (cmd: string, args?: object) => {
       if (cmd === "repaste_history_text") {
         throw "正在听写中，请先结束后再重新粘贴";
+      }
+      if (cmd === "send_history_feedback") {
+        throw "纠错回流提交失败，请稍后重试";
       }
       return baseImpl?.(cmd, args as never);
     });
@@ -853,6 +869,10 @@ describe("WhisperFlow Apple HIG Dynamic Island", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("正在听写中");
 
     await user.click(screen.getByText(/原始转写 Multi-UAV/));
+    await user.click(screen.getByRole("button", { name: "纠错" }));
+    await user.click(screen.getByRole("button", { name: "纠错回流 M4" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("纠错回流提交失败");
+
     await user.click(screen.getByRole("button", { name: "删除" }));
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("delete_history_item", { id: "hist-1" });
@@ -900,12 +920,14 @@ describe("WhisperFlow Apple HIG Dynamic Island", () => {
       eager: true,
     }) as Record<string, string>;
     const corpus = Object.entries(rawSources)
-      .filter(
-        ([file]) =>
-          !file.includes("/__tests__/") &&
-          !file.includes("/test/") &&
-          !file.endsWith("/i18n.ts"),
-      )
+      .filter(([file]) => {
+        const normalized = file.replace(/\\/g, "/");
+        return (
+          !normalized.includes("/__tests__/") &&
+          !normalized.includes("/test/") &&
+          !normalized.endsWith("/i18n.ts")
+        );
+      })
       .map(([, content]) => content)
       .join("\n");
     const unused = Object.keys(dictionaries["zh-CN"]).filter(

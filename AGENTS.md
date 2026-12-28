@@ -16,7 +16,7 @@ WhisperFlow is a lean, standalone **Windows Superwhisper-style Global Hotkey Flo
 - `src-tauri/src/engine.rs` — Managed/shared `whisper-cs-asr` process manager, rich `/health` telemetry, in-place `POST /v1/models/switch`, Kora glossary & `/v1/asr/config` sync, `/v1/audio/transcriptions` & multipart `/v1/feedback` HTTP client
 - `src-tauri/src/config.rs` — Atomic JSON settings, 100-item history, and bounded 30-clip local feedback audio cache under `%LOCALAPPDATA%\WhisperFlow`
 - `src-tauri/src/lib.rs` — Tauri 2 commands, system tray, global shortcut (`Toggle` / `Push-to-Talk`), single-window Dynamic Island lifecycle (`idle` / `active` / `toast` / `expanded`), debounced dock snap, speaker quick-enroll & history re-paste
-- `src/components/DynamicIsland.tsx` — Apple HIG 4-state obsidian frosted Dynamic Island (`156×36` Idle, `320×56` Active/Toast, `380×440` Expanded Drawer)
+- `src/components/DynamicIsland.tsx` — Apple HIG 4-state obsidian frosted Dynamic Island (`156×36` Idle / `180×56` window, `320×56` Active & Toast / `344×76` window, `380×440` Expanded Drawer / `404×468` window)
 - `src/components/island/` (`IslandVoicePanel`, `IslandHistoryPanel`, `IslandSettingsPanel`) — Bilingual (`zh-CN` / `en`) dual-flagship (`v6 Pro` / `v5 Fast`), voiceprint, history, and folded settings panels
 
 ## Core Non-Negotiable Guardrails (Summary of `docs/rules.md`)
