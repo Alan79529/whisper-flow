@@ -935,4 +935,45 @@ describe("WhisperFlow Apple HIG Dynamic Island", () => {
     );
     expect(unused).toEqual([]);
   });
+
+  it("does not revert an expanded drawer back to idle when slow fetchModelHub resolves late", async () => {
+    const user = userEvent.setup();
+    createHarness({ engineRunning: true, healthOk: true, islandMode: "idle" });
+    const baseImpl = invokeMock.getMockImplementation();
+    let resolveHub!: (value: unknown) => void;
+    const deferredHub = new Promise((resolve) => {
+      resolveHub = resolve;
+    });
+    invokeMock.mockImplementation(async (cmd: string, args?: object) => {
+      if (cmd === "fetch_model_hub") {
+        return await deferredHub;
+      }
+      return baseImpl?.(cmd, args as never);
+    });
+
+    render(<App />);
+    await user.click(await screen.findByTestId("island-idle-capsule"));
+    expect(screen.getByTestId("whisperflow-island")).toHaveAttribute("data-mode", "expanded");
+
+    await act(async () => {
+      resolveHub({
+        repo_id: DEFAULT_HUB_REPO_ID,
+        updated_at: "2026-12-25",
+        default_model: "v6-large-v3-pro",
+        mirrors: ["https://huggingface.co", "https://hf-mirror.com"],
+        models: [],
+        gpu: {
+          available: true,
+          name: "NVIDIA Test GPU",
+          vram_mb: 8188,
+          recommended_model_id: "v6-large-v3-pro",
+        },
+        offline_fallback: false,
+      });
+      await Promise.resolve();
+    });
+
+    expect(screen.getByTestId("whisperflow-island")).toHaveAttribute("data-mode", "expanded");
+    expect(screen.getByTestId("island-expanded-drawer")).toBeInTheDocument();
+  });
 });
