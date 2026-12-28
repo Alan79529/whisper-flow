@@ -81,6 +81,18 @@ fn default_preferred_mirror() -> String {
     "auto".into()
 }
 
+fn default_island_dock() -> String {
+    "top".into()
+}
+
+pub fn normalize_island_dock(value: &str) -> String {
+    if value.trim().eq_ignore_ascii_case("bottom") {
+        "bottom".into()
+    } else {
+        "top".into()
+    }
+}
+
 pub fn normalize_preferred_mirror(value: &str) -> String {
     match value.trim().to_ascii_lowercase().as_str() {
         "hf-mirror" | "hf-mirror.com" | "https://hf-mirror.com" => "hf-mirror".into(),
@@ -126,6 +138,8 @@ pub struct AppSettings {
     pub preferred_mirror: String,
     #[serde(default = "default_true")]
     pub retain_feedback_audio: bool,
+    #[serde(default = "default_island_dock")]
+    pub island_dock: String,
 }
 
 impl Default for AppSettings {
@@ -156,6 +170,7 @@ impl Default for AppSettings {
             hub_repo_id: default_hub_repo_id(),
             preferred_mirror: default_preferred_mirror(),
             retain_feedback_audio: default_true(),
+            island_dock: default_island_dock(),
         }
     }
 }
@@ -194,6 +209,7 @@ impl AppSettings {
         if self.language.trim().is_empty() {
             self.language = default_language();
         }
+        self.island_dock = normalize_island_dock(&self.island_dock);
         self
     }
 }
@@ -212,6 +228,11 @@ pub fn migrate_legacy_settings(settings: &mut AppSettings) -> bool {
     let normalized = normalize_preferred_mirror(&settings.preferred_mirror);
     if settings.preferred_mirror != normalized {
         settings.preferred_mirror = normalized;
+        changed = true;
+    }
+    let dock = normalize_island_dock(&settings.island_dock);
+    if settings.island_dock != dock {
+        settings.island_dock = dock;
         changed = true;
     }
     changed
@@ -363,6 +384,7 @@ mod tests {
         assert_eq!(s.hub_repo_id, DEFAULT_HUB_REPO_ID);
         assert_eq!(s.preferred_mirror, "auto");
         assert!(s.retain_feedback_audio);
+        assert_eq!(s.island_dock, "top");
     }
 
     #[test]
@@ -395,9 +417,11 @@ mod tests {
         assert_eq!(loaded.hub_repo_id, DEFAULT_HUB_REPO_ID);
         assert_eq!(loaded.preferred_mirror, "auto");
         assert!(loaded.retain_feedback_audio);
+        assert_eq!(loaded.island_dock, "top");
         let disabled: AppSettings =
             serde_json::from_str(r#"{"auto_start_engine":false}"#).unwrap();
         assert!(!disabled.auto_start_engine);
+        assert_eq!(disabled.island_dock, "top");
     }
 
     #[test]
@@ -623,6 +647,42 @@ mod tests {
         assert_eq!(settings.hub_repo_id, DEFAULT_HUB_REPO_ID);
         assert_eq!(settings.language, "zh");
         assert_eq!(normalize_preferred_mirror("nope"), "auto");
+    }
+
+    #[test]
+    fn island_dock_defaults_and_normalizes() {
+        assert_eq!(AppSettings::default().island_dock, "top");
+        assert_eq!(normalize_island_dock("bottom"), "bottom");
+        assert_eq!(normalize_island_dock(" BOTTOM "), "bottom");
+        assert_eq!(normalize_island_dock("top"), "top");
+        assert_eq!(normalize_island_dock("left"), "top");
+        assert_eq!(normalize_island_dock(""), "top");
+
+        let missing: AppSettings = serde_json::from_str(r#"{"locale":"zh-CN"}"#).unwrap();
+        assert_eq!(missing.island_dock, "top");
+
+        let persisted = AppSettings {
+            island_dock: " Bottom ".into(),
+            ..AppSettings::default()
+        }
+        .synced_for_persist();
+        assert_eq!(persisted.island_dock, "bottom");
+
+        let mut migrated = AppSettings {
+            island_dock: "LEFT".into(),
+            repo_path: DEFAULT_REPO_PATH.into(),
+            ..AppSettings::default()
+        };
+        if !Path::new(DEFAULT_REPO_PATH).is_dir() {
+            let root = scratch_dir();
+            migrated.repo_path = root.to_string_lossy().into_owned();
+            assert!(migrate_legacy_settings(&mut migrated));
+            assert_eq!(migrated.island_dock, "top");
+            let _ = fs::remove_dir_all(root);
+        } else {
+            assert!(migrate_legacy_settings(&mut migrated));
+            assert_eq!(migrated.island_dock, "top");
+        }
     }
 
     #[test]
