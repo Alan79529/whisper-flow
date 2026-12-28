@@ -51,9 +51,9 @@ pub struct AppState {
     started_at: Mutex<Option<Instant>>,
     download_cancel: Arc<AtomicBool>,
     active_context: Mutex<context::ForegroundContext>,
-    island_mode: Mutex<IslandMode>,
+    island_ctrl: Mutex<IslandController>,
+    island_window_lock: Mutex<()>,
     island_gen: AtomicU64,
-    expanded_at: Mutex<Option<Instant>>,
     dialog_open: AtomicBool,
     enrolling_speaker: AtomicBool,
 }
@@ -99,13 +99,84 @@ impl AppState {
             started_at: Mutex::new(None),
             download_cancel: Arc::new(AtomicBool::new(false)),
             active_context: Mutex::new(context::ForegroundContext::default()),
-            island_mode: Mutex::new(IslandMode::Idle),
+            island_ctrl: Mutex::new(IslandController::default()),
+            island_window_lock: Mutex::new(()),
             island_gen: AtomicU64::new(0),
-            expanded_at: Mutex::new(None),
             dialog_open: AtomicBool::new(false),
             enrolling_speaker: AtomicBool::new(false),
         }
     }
+}
+
+#[derive(Debug, Clone)]
+struct IslandController {
+    mode: IslandMode,
+    expanded_at: Option<Instant>,
+}
+
+impl Default for IslandController {
+    fn default() -> Self {
+        Self {
+            mode: IslandMode::Idle,
+            expanded_at: None,
+        }
+    }
+}
+
+impl IslandController {
+    fn transition(&mut self, target: IslandMode, now: Instant) -> bool {
+        let was_expanded = self.mode == IslandMode::Expanded;
+        self.mode = target;
+        self.expanded_at = if target == IslandMode::Expanded {
+            Some(now)
+        } else {
+            None
+        };
+        was_expanded
+    }
+
+    fn should_collapse_on_blur(&self, dialog_open: bool, now: Instant) -> bool {
+        self.mode == IslandMode::Expanded
+            && !dialog_open
+            && self
+                .expanded_at
+                .map(|started| now.saturating_duration_since(started) >= EXPAND_BLUR_GRACE)
+                .unwrap_or(false)
+    }
+}
+
+fn try_begin_recording(snap: &mut StateSnapshot, enrolling: &AtomicBool) -> bool {
+    if enrolling.load(Ordering::SeqCst) {
+        return false;
+    }
+    if snap.state == "recording" || snap.state == "transcribing" {
+        return false;
+    }
+    *snap = StateSnapshot {
+        state: "recording".into(),
+        text: String::new(),
+        error: None,
+        elapsed_ms: 0,
+        pasted: false,
+    };
+    true
+}
+
+fn try_begin_enrollment(snap: &StateSnapshot, enrolling: &AtomicBool) -> Result<(), bool> {
+    if snap.state == "recording" || snap.state == "transcribing" {
+        return Err(true);
+    }
+    if enrolling
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err(false);
+    }
+    Ok(())
+}
+
+fn can_repaste_in_phase(phase: &str) -> bool {
+    phase != "recording" && phase != "transcribing"
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -404,54 +475,57 @@ fn emit_island_layout(app: &AppHandle, payload: &IslandLayoutPayload) {
 
 fn apply_island_mode(app: &AppHandle, target: IslandMode, immediate_shrink: bool) -> IslandLayoutPayload {
     let state = app.state::<AppState>();
-    let gen = state.island_gen.fetch_add(1, Ordering::SeqCst) + 1;
-    let previous = *lock(&state.island_mode);
     let dock = config::normalize_island_dock(&lock(&state.settings).island_dock);
     let payload = IslandLayoutPayload {
         mode: target,
         dock: dock.clone(),
     };
+    let mut deferred_gen: Option<u64> = None;
 
-    if target == IslandMode::Expanded {
-        *lock(&state.island_mode) = IslandMode::Expanded;
-        *lock(&state.expanded_at) = Some(Instant::now());
+    {
+        let _win_guard = lock(&state.island_window_lock);
+        let (gen, was_expanded) = {
+            let mut ctrl = lock(&state.island_ctrl);
+            let gen = state.island_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            let was_expanded = ctrl.transition(target, Instant::now());
+            (gen, was_expanded)
+        };
+
         if let Some(window) = island_window(app) {
-            place_island_window(&window, target, &dock);
-            let _ = window.set_focusable(true);
-            let _ = window.show();
-            let _ = window.set_focus();
+            if target == IslandMode::Expanded {
+                place_island_window(&window, target, &dock);
+                let _ = window.set_focusable(true);
+                let _ = window.show();
+                let _ = window.set_focus();
+            } else {
+                let _ = window.set_focusable(false);
+                let focused = window.is_focused().unwrap_or(false);
+                if was_expanded && focused && immediate_shrink {
+                    let _ = window.hide();
+                    place_island_window(&window, target, &dock);
+                    let _ = window.show();
+                } else if was_expanded && !immediate_shrink {
+                    deferred_gen = Some(gen);
+                } else {
+                    place_island_window(&window, target, &dock);
+                    let _ = window.show();
+                }
+            }
         }
-        emit_island_layout(app, &payload);
-        return payload;
     }
 
-    let was_expanded = previous == IslandMode::Expanded;
-    *lock(&state.island_mode) = target;
-    *lock(&state.expanded_at) = None;
+    emit_island_layout(app, &payload);
 
-    let Some(window) = island_window(app) else {
-        emit_island_layout(app, &payload);
-        return payload;
-    };
-    let _ = window.set_focusable(false);
-    let focused = window.is_focused().unwrap_or(false);
-    if was_expanded && focused && immediate_shrink {
-        let _ = window.hide();
-        place_island_window(&window, target, &dock);
-        let _ = window.show();
-        emit_island_layout(app, &payload);
-        return payload;
-    }
-    if was_expanded && !immediate_shrink {
-        emit_island_layout(app, &payload);
+    if let Some(gen) = deferred_gen {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(COLLAPSE_SHRINK_DELAY).await;
             let state = app.state::<AppState>();
+            let _win_guard = lock(&state.island_window_lock);
             if state.island_gen.load(Ordering::SeqCst) != gen {
                 return;
             }
-            let mode = *lock(&state.island_mode);
+            let mode = lock(&state.island_ctrl).mode;
             let dock = config::normalize_island_dock(&lock(&state.settings).island_dock);
             if let Some(window) = island_window(&app) {
                 if window.is_focused().unwrap_or(false) {
@@ -461,11 +535,8 @@ fn apply_island_mode(app: &AppHandle, target: IslandMode, immediate_shrink: bool
                 let _ = window.show();
             }
         });
-        return payload;
     }
-    place_island_window(&window, target, &dock);
-    let _ = window.show();
-    emit_island_layout(app, &payload);
+
     payload
 }
 
@@ -487,24 +558,23 @@ fn schedule_return_to_idle(app: &AppHandle, delay_ms: u64) {
             return;
         }
         emit_state(&app, "idle", "", None, 0, false);
-        if *lock(&state.island_mode) != IslandMode::Expanded {
-            apply_island_mode(&app, IslandMode::Idle, true);
-        }
+        collapse_island_if_needed(&app, IslandMode::Idle, true);
     });
 }
 
 fn collapse_island_if_needed(app: &AppHandle, target: IslandMode, immediate: bool) {
-    if *lock(&app.state::<AppState>().island_mode) != IslandMode::Expanded {
+    if lock(&app.state::<AppState>().island_ctrl).mode != IslandMode::Expanded {
         apply_island_mode(app, target, immediate);
     }
 }
 
 fn toggle_island_expanded(app: &AppHandle) {
-    if *lock(&app.state::<AppState>().island_mode) == IslandMode::Expanded {
-        apply_island_mode(app, IslandMode::Idle, true);
+    let next = if lock(&app.state::<AppState>().island_ctrl).mode == IslandMode::Expanded {
+        IslandMode::Idle
     } else {
-        apply_island_mode(app, IslandMode::Expanded, true);
-    }
+        IslandMode::Expanded
+    };
+    apply_island_mode(app, next, true);
 }
 
 fn start_elapsed_ticker(app: &AppHandle, session: u64) {
@@ -545,21 +615,11 @@ fn start_max_duration_watch(app: &AppHandle, session: u64) {
 
 fn start_recording(app: &AppHandle, from_ui: bool) {
     let state = app.state::<AppState>();
-    if state.enrolling_speaker.load(Ordering::SeqCst) {
-        return;
-    }
     {
         let mut snap = lock(&state.snapshot);
-        if snap.state == "recording" || snap.state == "transcribing" {
+        if !try_begin_recording(&mut snap, &state.enrolling_speaker) {
             return;
         }
-        *snap = StateSnapshot {
-            state: "recording".into(),
-            text: String::new(),
-            error: None,
-            elapsed_ms: 0,
-            pasted: false,
-        };
     }
     state.pending_stop.store(false, Ordering::SeqCst);
     state.from_ui.store(from_ui, Ordering::SeqCst);
@@ -567,8 +627,14 @@ fn start_recording(app: &AppHandle, from_ui: bool) {
     state.hide_gen.fetch_add(1, Ordering::SeqCst);
     *lock(&state.started_at) = Some(Instant::now());
     let session = state.transcribe_gen.fetch_add(1, Ordering::SeqCst) + 1;
-    apply_island_mode(app, IslandMode::Active, true);
-    *lock(&state.active_context) = context::detect_foreground_context();
+    let was_expanded = lock(&state.island_ctrl).mode == IslandMode::Expanded;
+    if !was_expanded {
+        *lock(&state.active_context) = context::detect_foreground_context();
+        apply_island_mode(app, IslandMode::Active, true);
+    } else {
+        apply_island_mode(app, IslandMode::Active, true);
+        *lock(&state.active_context) = context::detect_foreground_context();
+    }
     let _ = app.emit(STATE_EVENT, lock(&state.snapshot).clone());
     start_elapsed_ticker(app, session);
     start_max_duration_watch(app, session);
@@ -1067,7 +1133,7 @@ fn update_settings(
         let _ = app.emit(LOCALE_EVENT, settings.locale.clone());
     }
     if settings.island_dock != previous.island_dock {
-        let mode = *lock(&state.island_mode);
+        let mode = lock(&state.island_ctrl).mode;
         apply_island_mode(&app, mode, true);
     }
     Ok(settings)
@@ -1157,12 +1223,11 @@ fn toggle_dictation(app: AppHandle) -> StateSnapshot {
     let island_focused = island_window(&app)
         .and_then(|window| window.is_focused().ok())
         .unwrap_or(false);
-    let expanded = *lock(&app.state::<AppState>().island_mode) == IslandMode::Expanded;
+    let expanded = lock(&app.state::<AppState>().island_ctrl).mode == IslandMode::Expanded;
     if expanded {
         apply_island_mode(&app, IslandMode::Active, true);
     }
-    let from_ui = island_focused && !expanded;
-    toggle_recording(&app, from_ui);
+    toggle_recording(&app, island_focused);
     live_snapshot(&app.state::<AppState>())
 }
 
@@ -1282,10 +1347,26 @@ fn format_island_mode_error(locale: &str) -> String {
     }
 }
 
+fn format_island_save_error(locale: &str) -> String {
+    if engine::is_english_locale(locale) {
+        "Could not save dock position".into()
+    } else {
+        "无法保存灵动岛停靠位置，请稍后重试".into()
+    }
+}
+
+fn format_repaste_busy_error(locale: &str) -> String {
+    if engine::is_english_locale(locale) {
+        "Finish dictation before re-pasting.".into()
+    } else {
+        "正在听写中，请先结束后再重新粘贴".into()
+    }
+}
+
 #[tauri::command]
 fn get_island_layout(state: State<AppState>) -> IslandLayoutPayload {
     IslandLayoutPayload {
-        mode: *lock(&state.island_mode),
+        mode: lock(&state.island_ctrl).mode,
         dock: config::normalize_island_dock(&lock(&state.settings).island_dock),
     }
 }
@@ -1343,12 +1424,15 @@ fn snap_island_dock(app: AppHandle, dock: Option<String>) -> Result<IslandLayout
     {
         let state = app.state::<AppState>();
         let mut settings = lock(&state.settings);
+        let locale = settings.locale.clone();
         settings.island_dock = chosen;
         let synced = settings.clone().synced_for_persist();
-        synced.save(&state.paths)?;
+        synced
+            .save(&state.paths)
+            .map_err(|_| format_island_save_error(&locale))?;
         *settings = synced;
     }
-    let mode = *lock(&app.state::<AppState>().island_mode);
+    let mode = lock(&app.state::<AppState>().island_ctrl).mode;
     Ok(apply_island_mode(&app, mode, true))
 }
 
@@ -1356,6 +1440,14 @@ fn snap_island_dock(app: AppHandle, dock: Option<String>) -> Result<IslandLayout
 async fn repaste_history_text(app: AppHandle, text: String) -> Result<bool, String> {
     if text.trim().is_empty() {
         return Ok(false);
+    }
+    {
+        let state = app.state::<AppState>();
+        let phase = lock(&state.snapshot).state.clone();
+        if !can_repaste_in_phase(&phase) {
+            let locale = lock(&state.settings).locale.clone();
+            return Err(format_repaste_busy_error(&locale));
+        }
     }
     apply_island_mode(&app, IslandMode::Idle, true);
     tokio::time::sleep(Duration::from_millis(120)).await;
@@ -1417,16 +1509,9 @@ async fn enroll_speaker_profile(
     let locale = lock(&app.state::<AppState>().settings).locale.clone();
     {
         let state = app.state::<AppState>();
-        let phase = lock(&state.snapshot).state.clone();
-        if phase == "recording" || phase == "transcribing" {
-            return Err(format_enroll_busy(&locale, true));
-        }
-        if state
-            .enrolling_speaker
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return Err(format_enroll_busy(&locale, false));
+        let snap = lock(&state.snapshot);
+        if let Err(recording) = try_begin_enrollment(&snap, &state.enrolling_speaker) {
+            return Err(format_enroll_busy(&locale, recording));
         }
     }
     let enroll_state = app.state::<AppState>();
@@ -1672,17 +1757,15 @@ fn intercept_island_events(window: &Window, event: &WindowEvent) {
         }
         WindowEvent::Focused(false) => {
             let app = window.app_handle();
-            let state = app.state::<AppState>();
-            if *lock(&state.island_mode) != IslandMode::Expanded {
-                return;
-            }
-            if state.dialog_open.load(Ordering::SeqCst) {
-                return;
-            }
-            let ready = lock(&state.expanded_at)
-                .map(|started| started.elapsed() >= EXPAND_BLUR_GRACE)
-                .unwrap_or(false);
-            if ready {
+            let should_collapse = {
+                let state = app.state::<AppState>();
+                let ctrl = lock(&state.island_ctrl);
+                ctrl.should_collapse_on_blur(
+                    state.dialog_open.load(Ordering::SeqCst),
+                    Instant::now(),
+                )
+            };
+            if should_collapse {
                 apply_island_mode(app, IslandMode::Idle, false);
             }
         }
@@ -1839,5 +1922,47 @@ mod tests {
         assert_eq!(choose_dock_from_position(1018.0, 56.0, 0.0, 1080.0), "bottom");
         assert_eq!(choose_dock_from_position(500.0, 80.0, 0.0, 1080.0), "bottom");
         assert_eq!(choose_dock_from_position(40.0, 56.0, 40.0, 800.0), "top");
+    }
+
+    #[test]
+    fn island_controller_tracks_transitions_and_blur_grace() {
+        let t0 = Instant::now();
+        let mut ctrl = IslandController::default();
+        assert!(!ctrl.transition(IslandMode::Expanded, t0));
+        assert_eq!(ctrl.mode, IslandMode::Expanded);
+        assert!(!ctrl.should_collapse_on_blur(false, t0 + Duration::from_millis(100)));
+        assert!(!ctrl.should_collapse_on_blur(true, t0 + Duration::from_secs(1)));
+        assert!(ctrl.should_collapse_on_blur(false, t0 + Duration::from_millis(300)));
+        assert!(ctrl.transition(IslandMode::Idle, t0 + Duration::from_secs(1)));
+        assert_eq!(ctrl.mode, IslandMode::Idle);
+        assert!(ctrl.expanded_at.is_none());
+        assert!(!ctrl.should_collapse_on_blur(false, t0 + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn recording_and_speaker_enrollment_are_mutually_exclusive() {
+        let mut snap = StateSnapshot::idle();
+        let enrolling = AtomicBool::new(false);
+        assert!(try_begin_enrollment(&snap, &enrolling).is_ok());
+        assert!(enrolling.load(Ordering::SeqCst));
+        assert!(!try_begin_recording(&mut snap, &enrolling));
+        assert_eq!(snap.state, "idle");
+        assert_eq!(try_begin_enrollment(&snap, &enrolling), Err(false));
+
+        enrolling.store(false, Ordering::SeqCst);
+        assert!(try_begin_recording(&mut snap, &enrolling));
+        assert_eq!(snap.state, "recording");
+        assert_eq!(try_begin_enrollment(&snap, &enrolling), Err(true));
+        assert!(!enrolling.load(Ordering::SeqCst));
+        assert!(!try_begin_recording(&mut snap, &enrolling));
+    }
+
+    #[test]
+    fn repaste_is_blocked_during_active_dictation() {
+        assert!(can_repaste_in_phase("idle"));
+        assert!(can_repaste_in_phase("done"));
+        assert!(can_repaste_in_phase("error"));
+        assert!(!can_repaste_in_phase("recording"));
+        assert!(!can_repaste_in_phase("transcribing"));
     }
 }

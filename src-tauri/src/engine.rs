@@ -415,9 +415,9 @@ pub fn format_speaker_delete_error(locale: &str) -> String {
 
 pub fn format_speaker_name_error(locale: &str) -> String {
     if is_english_locale(locale) {
-        "Speaker name is invalid. Use letters, digits, _ or -.".into()
+        "Speaker name is invalid. Use letters, digits, CJK characters, _ or -.".into()
     } else {
-        "说话人名称无效，请使用字母、数字、下划线或短横线".into()
+        "说话人名称无效，请使用汉字、字母、数字、下划线或短横线".into()
     }
 }
 
