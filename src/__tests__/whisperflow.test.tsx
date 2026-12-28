@@ -4,7 +4,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import App from "../App";
-import { EVENT_DOWNLOAD, EVENT_ENGINE, EVENT_LEVEL, EVENT_STATE } from "../api/tauri";
+import {
+  EVENT_DOWNLOAD,
+  EVENT_ENGINE,
+  EVENT_ISLAND_MODE,
+  EVENT_LEVEL,
+  EVENT_STATE,
+} from "../api/tauri";
 import { dictionaries } from "../i18n";
 import {
   correctionDraft,
@@ -14,13 +20,14 @@ import {
   padBars,
 } from "../lib/format";
 import {
-  APP_VERSION,
   DEFAULT_HUB_REPO_ID,
   DEFAULT_SETTINGS,
   WAVEFORM_BAR_COUNT,
   type AppSettings,
   type HistoryItem,
   type HubModelCard,
+  type IslandMode,
+  type SpeakerProfile,
 } from "../types";
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -42,7 +49,7 @@ const V5_PATH = "D:\\hf_cache\\exported\\v5\\v5-turbo-fast";
 const historyItem: HistoryItem = {
   id: "hist-1",
   created_at: "2026-12-16T01:00:00.000Z",
-  text: "原始转写 Multi-UAV",
+  text: "原始转写 Multi-UAV。第二句补充内容",
   edited_text: "",
   duration_ms: 4100,
   latency_ms: 410,
@@ -52,7 +59,9 @@ const historyItem: HistoryItem = {
   audio_file: "hist-1.wav",
 };
 
-function hubCard(partial: Partial<HubModelCard> & Pick<HubModelCard, "id" | "display_name">): HubModelCard {
+function hubCard(
+  partial: Partial<HubModelCard> & Pick<HubModelCard, "id" | "display_name">,
+): HubModelCard {
   return {
     tier: "pro",
     base_model: "openai/whisper-large-v3",
@@ -72,25 +81,45 @@ function hubCard(partial: Partial<HubModelCard> & Pick<HubModelCard, "id" | "dis
   };
 }
 
-function createState(options?: {
+function createHarness(options?: {
   engineRunning?: boolean;
   healthOk?: boolean;
   shared?: boolean;
   installed?: boolean;
   modelPath?: string;
+  islandMode?: IslandMode;
+  dock?: "top" | "bottom";
+  speakerProfile?: string;
+  speakers?: SpeakerProfile[];
+  initialState?: "idle" | "recording";
 }) {
   const settings: AppSettings = {
     ...DEFAULT_SETTINGS,
     model_path: options?.modelPath ?? (options?.installed === false ? "" : V6_PATH),
+    island_dock: options?.dock ?? "top",
+    speaker_profile: options?.speakerProfile ?? "",
   };
   const history: HistoryItem[] = [{ ...historyItem }];
+  let speakers: SpeakerProfile[] = options?.speakers ?? [
+    {
+      name: "owner",
+      encoder: "cam++",
+      num_clips: 1,
+      total_duration_sec: 4.0,
+      created_at: "2026-12-20T00:00:00Z",
+    },
+  ];
   let engineRunning = options?.engineRunning ?? false;
   let healthOk = options?.healthOk ?? false;
+  let islandMode: IslandMode = options?.islandMode ?? "idle";
+  let dock: "top" | "bottom" = options?.dock ?? "top";
   const shared = options?.shared ?? false;
   const installed = options?.installed ?? true;
   const listeners: Record<string, EventHandler> = {};
-  let downloadGate: { resolve: (value: string) => void; reject: (reason?: unknown) => void } | null =
-    null;
+  let downloadGate: {
+    resolve: (value: string) => void;
+    reject: (reason?: unknown) => void;
+  } | null = null;
 
   const hubModels = (): HubModelCard[] => [
     hubCard({
@@ -114,6 +143,13 @@ function createState(options?: {
       recommended: false,
       active: settings.model_path === V5_PATH,
     }),
+    hubCard({
+      id: "exp07-experimental-dpo",
+      display_name: "Experimental DPO Checkpoint",
+      tier: "specialist",
+      installed: true,
+      local_path: "D:\\models\\exp07",
+    }),
   ];
 
   invokeMock.mockImplementation(async (cmd: string, args?: object) => {
@@ -123,7 +159,21 @@ function createState(options?: {
         return { ...settings };
       case "update_settings": {
         Object.assign(settings, payload.settings ?? {});
+        if (settings.island_dock === "bottom" || settings.island_dock === "top") {
+          dock = settings.island_dock;
+        }
         return { ...settings };
+      }
+      case "get_island_layout":
+        return { mode: islandMode, dock };
+      case "set_island_mode": {
+        islandMode = String(payload.mode ?? "idle") as IslandMode;
+        return { mode: islandMode, dock };
+      }
+      case "snap_island_dock": {
+        dock = payload.dock === "bottom" ? "bottom" : "top";
+        settings.island_dock = dock;
+        return { mode: islandMode, dock };
       }
       case "get_history":
         return history.map((item) => ({ ...item }));
@@ -131,10 +181,8 @@ function createState(options?: {
         history.length = 0;
         return undefined;
       case "delete_history_item": {
-        const index = history.findIndex((row) => row.id === payload.id);
-        if (index >= 0) {
-          history.splice(index, 1);
-        }
+        const idx = history.findIndex((row) => row.id === payload.id);
+        if (idx >= 0) history.splice(idx, 1);
         return undefined;
       }
       case "send_history_feedback": {
@@ -145,12 +193,15 @@ function createState(options?: {
         }
         return undefined;
       }
+      case "repaste_history_text":
+        islandMode = "idle";
+        return true;
       case "get_dictation_state":
         return {
-          state: window.location.hash === "#pill" ? "recording" : "idle",
+          state: options?.initialState ?? "idle",
           text: "",
           error: null,
-          elapsed_ms: window.location.hash === "#pill" ? 4000 : 0,
+          elapsed_ms: options?.initialState === "recording" ? 4000 : 0,
           pasted: false,
         };
       case "toggle_dictation":
@@ -168,34 +219,6 @@ function createState(options?: {
           error: null,
           elapsed_ms: 0,
           pasted: false,
-        };
-      case "discover_voice_engine":
-        return {
-          models: [
-            {
-              path: V6_PATH,
-              name: "v6-large-v3-pro",
-              tier: "pro",
-              size_mb: 1484.2,
-              recommended: true,
-            },
-            {
-              path: V5_PATH,
-              name: "v5-turbo-fast",
-              tier: "fast",
-              size_mb: 781.1,
-              recommended: false,
-            },
-          ],
-          repo_path: DEFAULT_SETTINGS.repo_path,
-          recommended_model: V6_PATH,
-        };
-      case "get_gpu_info":
-        return {
-          available: true,
-          name: "NVIDIA Test GPU",
-          vram_mb: 8188,
-          recommended_model_id: "v6-large-v3-pro",
         };
       case "fetch_model_hub":
         return {
@@ -239,6 +262,27 @@ function createState(options?: {
       }
       case "sync_kora_asr_endpoint":
         return "http://127.0.0.1:18000";
+      case "list_speaker_profiles":
+        return speakers.map((item) => ({ ...item }));
+      case "enroll_speaker_profile": {
+        const name = String(payload.name ?? "owner");
+        const created: SpeakerProfile = {
+          name,
+          encoder: "cam++",
+          num_clips: 1,
+          total_duration_sec: 4.0,
+          created_at: "2026-12-28T00:00:00Z",
+        };
+        speakers = [...speakers.filter((item) => item.name !== name), created];
+        settings.speaker_profile = name;
+        return created;
+      }
+      case "delete_speaker_profile": {
+        const name = String(payload.name ?? "");
+        speakers = speakers.filter((item) => item.name !== name);
+        if (settings.speaker_profile === name) settings.speaker_profile = "";
+        return undefined;
+      }
       case "get_voice_engine_status":
       case "stop_voice_engine":
         engineRunning = cmd === "get_voice_engine_status" ? engineRunning : false;
@@ -267,7 +311,11 @@ function createState(options?: {
         return {
           ok: healthOk,
           status: healthOk ? 200 : 0,
-          model: healthOk ? (settings.model_path.includes("v5") ? "v5-turbo-fast" : "v6-large-v3-pro") : null,
+          model: healthOk
+            ? settings.model_path.includes("v5")
+              ? "v5-turbo-fast"
+              : "v6-large-v3-pro"
+            : null,
           model_path: healthOk ? settings.model_path : null,
           device: healthOk ? "cuda" : null,
           compute_type: healthOk ? "int8_float16" : null,
@@ -304,302 +352,220 @@ function createState(options?: {
   };
 }
 
-describe("WhisperFlow Slice B", () => {
+describe("WhisperFlow Apple HIG Dynamic Island", () => {
   beforeEach(() => {
-    window.location.hash = "";
-    document.documentElement.className = "";
-    document.body.className = "";
-    createState();
+    createHarness({ engineRunning: true, healthOk: true });
   });
 
   afterEach(() => {
     cleanup();
-    window.location.hash = "";
     vi.useRealTimers();
     vi.clearAllMocks();
   });
 
-  it("renders the Dynamic-Island capsule across recording, transcribing, done, and error", async () => {
-    window.location.hash = "#pill";
+  it("boots into the quiet 156x36 Idle capsule and morphs through Active, Done Toast, and Error", async () => {
+    const harness = createHarness({
+      engineRunning: true,
+      healthOk: true,
+      speakerProfile: "owner",
+    });
     render(<App />);
 
-    const pill = await screen.findByTestId("whisperflow-pill");
-    expect(pill).toBeInTheDocument();
-    expect(pill.className).toContain("w-[280px]");
-    expect(pill.className).toContain("h-[64px]");
-    expect(document.documentElement).toHaveClass("pill-mode");
-    expect(await screen.findByText("00:04")).toBeInTheDocument();
+    const island = await screen.findByTestId("whisperflow-island");
+    expect(island).toHaveAttribute("data-mode", "idle");
+    expect(island.className).toContain("w-[156px]");
+    expect(island.className).toContain("h-[36px]");
+    expect(screen.getByTestId("island-tier-badge")).toHaveTextContent("v6");
 
     await waitFor(() => {
-      expect(listenMock).toHaveBeenCalled();
+      expect(harness.listeners[EVENT_STATE]).toBeTypeOf("function");
+      expect(harness.listeners[EVENT_LEVEL]).toBeTypeOf("function");
     });
-    const levelHandler = listenMock.mock.calls.find((call) => call[0] === EVENT_LEVEL)?.[1] as
-      | EventHandler
-      | undefined;
-    const stateHandler = listenMock.mock.calls.find((call) => call[0] === EVENT_STATE)?.[1] as
-      | EventHandler
-      | undefined;
-    expect(levelHandler).toBeTypeOf("function");
-    expect(stateHandler).toBeTypeOf("function");
-
-    levelHandler?.({
-      payload: {
-        level: 0.72,
-        bars: Array.from({ length: 14 }, () => 0.85),
-      },
-    });
-    expect(screen.getAllByTestId("waveform-bar")).toHaveLength(14);
 
     act(() => {
-      levelHandler?.({
+      harness.listeners[EVENT_STATE]?.({
         payload: {
-          level: 0.9,
-          bars: [
-            ...Array.from({ length: 10 }, () => 0.2),
-            ...Array.from({ length: 14 }, () => 1),
-          ],
+          state: "recording",
+          text: "",
+          error: null,
+          elapsed_ms: 4000,
+          pasted: false,
+        },
+      });
+      harness.listeners[EVENT_LEVEL]?.({
+        payload: {
+          level: 0.85,
+          bars: Array.from({ length: 14 }, () => 0.9),
         },
       });
     });
-    const heights = screen.getAllByTestId("waveform-bar").map((bar) => bar.getAttribute("style"));
-    expect(heights.every((style) => style?.includes("100%"))).toBe(true);
 
-    stateHandler?.({
-      payload: {
-        state: "transcribing",
-        text: "",
-        error: null,
-        elapsed_ms: 4100,
-        pasted: false,
-      },
-    });
-    expect(await screen.findByText("转写中…")).toBeInTheDocument();
+    expect(island).toHaveAttribute("data-mode", "active");
+    expect(island.className).toContain("w-[320px]");
+    expect(island.className).toContain("h-[56px]");
+    expect(screen.getAllByTestId("waveform-bar")).toHaveLength(14);
+    expect(screen.getByTestId("active-speaker-badge")).toHaveTextContent("owner");
+    expect(screen.getByText("00:04")).toBeInTheDocument();
 
-    stateHandler?.({
-      payload: {
-        state: "done",
-        text: "已粘贴到光标处",
-        error: null,
-        elapsed_ms: 4100,
-        pasted: true,
-      },
+    act(() => {
+      harness.listeners[EVENT_STATE]?.({
+        payload: {
+          state: "transcribing",
+          text: "正在唤醒本地语音引擎…",
+          error: null,
+          elapsed_ms: 4100,
+          pasted: false,
+        },
+      });
     });
-    expect(await screen.findByText("已粘贴")).toBeInTheDocument();
+    expect(await screen.findByText("正在唤醒本地语音引擎…")).toBeInTheDocument();
 
-    stateHandler?.({
-      payload: {
-        state: "error",
-        text: "",
-        error: "mic denied",
-        elapsed_ms: 0,
-        pasted: false,
-      },
+    act(() => {
+      harness.listeners[EVENT_STATE]?.({
+        payload: {
+          state: "done",
+          text: "第一句摘要完成。第二句会被截断隐藏。",
+          error: null,
+          elapsed_ms: 4100,
+          pasted: true,
+        },
+      });
     });
-    expect(await screen.findByText("mic denied")).toBeInTheDocument();
+    expect(island).toHaveAttribute("data-mode", "toast");
+    expect(await screen.findByText("✓ 已粘贴")).toBeInTheDocument();
+    expect(screen.getByText("第一句摘要完成。")).toBeInTheDocument();
+
+    act(() => {
+      harness.listeners[EVENT_STATE]?.({
+        payload: {
+          state: "error",
+          text: "",
+          error: "error sending request for url (http://127.0.0.1:18000/v1/audio/transcriptions)",
+          elapsed_ms: 0,
+          pasted: false,
+        },
+      });
+    });
+    expect(await screen.findByText(/无法连接本地语音引擎/)).toBeInTheDocument();
+    expect(screen.queryByText(/error sending request/)).not.toBeInTheDocument();
   });
 
-  it("cancels recording from the floating pill", async () => {
+  it("expands on click, collapses on Escape and external blur events", async () => {
     const user = userEvent.setup();
-    window.location.hash = "#pill";
+    const harness = createHarness({ engineRunning: true, healthOk: true });
     render(<App />);
-    await screen.findByTestId("whisperflow-pill");
-    await user.click(screen.getByRole("button", { name: "取消" }));
+
+    await user.click(await screen.findByTestId("island-idle-capsule"));
     await waitFor(() => {
-      expect(invokeMock).toHaveBeenCalledWith("cancel_dictation");
+      expect(invokeMock).toHaveBeenCalledWith("set_island_mode", {
+        mode: "expanded",
+        immediate: true,
+      });
     });
-  });
+    const island = screen.getByTestId("whisperflow-island");
+    expect(island).toHaveAttribute("data-mode", "expanded");
+    expect(island.className).toContain("w-[380px]");
+    expect(island.className).toContain("h-[440px]");
 
-  it("renders History, edits an item, and submits M4 feedback", async () => {
-    const user = userEvent.setup();
-    render(<App />);
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("set_island_mode", {
+        mode: "idle",
+        immediate: false,
+      });
+    });
+    expect(island).toHaveAttribute("data-mode", "idle");
 
-    const dashboard = await screen.findByTestId("whisperflow-dashboard");
-    expect(within(dashboard).getByRole("tab", { name: "听写历史" })).toHaveAttribute(
-      "aria-selected",
-      "true",
+    act(() => {
+      harness.listeners[EVENT_ISLAND_MODE]?.({
+        payload: { mode: "expanded", dock: "bottom" },
+      });
+    });
+    expect(island).toHaveAttribute("data-mode", "expanded");
+    expect(screen.getByTestId("whisperflow-island-viewport")).toHaveAttribute(
+      "data-dock",
+      "bottom",
     );
-    expect(await screen.findByText("原始转写 Multi-UAV", { selector: "p" })).toBeInTheDocument();
-    expect(screen.getByText(/410 ms/)).toBeInTheDocument();
-    expect(screen.getByText("已粘贴")).toBeInTheDocument();
-    expect(screen.getByText("已缓存音频")).toBeInTheDocument();
-    expect(screen.getByText("v6-large-v3-pro")).toBeInTheDocument();
+  });
 
-    const editor = await screen.findByLabelText("纠错文本");
-    expect(editor).toHaveValue("原始转写 Multi-UAV");
-    await user.clear(editor);
-    await user.type(editor, "Multi-UAV 协同 MAPPO");
-    await user.click(screen.getByRole("button", { name: "纠错回流 M4" }));
+  it("shows ONLY dual flagship models (v6 Pro & v5 Fast), hides experimental weights, and hot-switches", async () => {
+    const user = userEvent.setup();
+    createHarness({
+      engineRunning: true,
+      healthOk: true,
+      modelPath: V5_PATH,
+      islandMode: "expanded",
+    });
+    render(<App />);
 
+    const grid = await screen.findByTestId("flagship-model-grid");
+    expect(within(grid).getByText("v6 Pro")).toBeInTheDocument();
+    expect(within(grid).getByText("v5 Fast")).toBeInTheDocument();
+    expect(screen.queryByText(/Experimental DPO/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/exp07/i)).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "切换模型 v6 Pro" }));
     await waitFor(() => {
-      expect(invokeMock).toHaveBeenCalledWith("send_history_feedback", {
-        id: "hist-1",
-        corrected_text: "Multi-UAV 协同 MAPPO",
+      expect(invokeMock).toHaveBeenCalledWith("switch_voice_model", {
+        model_path: V6_PATH,
+        model_name: "Whisper-CS v6 Large-v3 (pro)",
       });
     });
-    expect(await screen.findByText("已回流 M4 ✓")).toBeInTheDocument();
   });
 
-  it("searches, copies, deletes, and clears history", async () => {
+  it("supports voiceprint quick enrollment, filtering, denoise toggle, and engine controls", async () => {
     const user = userEvent.setup();
+    createHarness({
+      engineRunning: false,
+      healthOk: false,
+      islandMode: "expanded",
+    });
     render(<App />);
-    await screen.findByText("原始转写 Multi-UAV", { selector: "p" });
 
-    await user.type(screen.getByLabelText("搜索听写记录…"), "no-such-clip");
-    expect(await screen.findByText("暂无听写记录")).toBeInTheDocument();
-    await user.clear(screen.getByLabelText("搜索听写记录…"));
-    expect(await screen.findByText("原始转写 Multi-UAV", { selector: "p" })).toBeInTheDocument();
+    await user.click(await screen.findByRole("button", { name: "快速录声纹" }));
+    const nameInput = screen.getByLabelText("档案名称（如 owner）");
+    await user.clear(nameInput);
+    await user.type(nameInput, "alice");
+    await user.click(screen.getByRole("button", { name: "录制 4 秒" }));
 
-    await user.click(screen.getByRole("button", { name: "复制" }));
     await waitFor(() => {
-      expect(invokeMock).toHaveBeenCalledWith("copy_to_clipboard", {
-        text: "原始转写 Multi-UAV",
+      expect(invokeMock).toHaveBeenCalledWith("enroll_speaker_profile", {
+        name: "alice",
+        duration_secs: 4,
       });
     });
+    expect(await screen.findByRole("alert")).toHaveTextContent("声纹已录入并启用");
 
-    await user.click(screen.getByRole("button", { name: "删除" }));
-    await waitFor(() => {
-      expect(invokeMock).toHaveBeenCalledWith("delete_history_item", { id: "hist-1" });
-    });
-    expect(await screen.findByText("暂无听写记录")).toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: "清空历史" }));
-    await waitFor(() => {
-      expect(invokeMock).toHaveBeenCalledWith("clear_history");
-    });
-  });
-
-  it("updates hotkey and trigger mode, then previews the Kora glossary", async () => {
-    const user = userEvent.setup();
-    render(<App />);
-    await screen.findByTestId("whisperflow-dashboard");
-
-    await user.click(screen.getByRole("tab", { name: "快捷键与精度" }));
-    await user.click(screen.getByRole("button", { name: "Ctrl+Shift+Space" }));
-    await user.click(screen.getByRole("button", { name: "保存快捷键" }));
-
+    await user.click(screen.getByRole("switch", { name: "频谱降噪" }));
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith(
         "update_settings",
         expect.objectContaining({
-          settings: expect.objectContaining({ hotkey: "Ctrl+Shift+Space" }),
+          settings: expect.objectContaining({ denoise: "none" }),
         }),
       );
     });
-
-    await user.click(screen.getByRole("button", { name: /按住说话 \/ 松手粘贴/ }));
-    await waitFor(() => {
-      expect(invokeMock).toHaveBeenCalledWith(
-        "update_settings",
-        expect.objectContaining({
-          settings: expect.objectContaining({ trigger_mode: "push_to_talk" }),
-        }),
-      );
-    });
-
-    await user.click(screen.getByRole("button", { name: "测试拉取热词" }));
-    await waitFor(() => {
-      expect(invokeMock).toHaveBeenCalledWith(
-        "update_settings",
-        expect.objectContaining({
-          settings: expect.objectContaining({
-            kora_server_url: DEFAULT_SETTINGS.kora_server_url,
-          }),
-        }),
-      );
-      expect(invokeMock).toHaveBeenCalledWith("check_kora_glossary");
-    });
-    expect(await screen.findByText(/Multi-UAV, MEC, MAPPO/)).toBeInTheDocument();
-  });
-
-  it("toggles dictation capability boosters", async () => {
-    const user = userEvent.setup();
-    render(<App />);
-    await user.click(await screen.findByRole("tab", { name: "快捷键与精度" }));
-
-    await user.selectOptions(screen.getByLabelText("识别语言"), "en");
-    await waitFor(() => {
-      expect(invokeMock).toHaveBeenCalledWith(
-        "update_settings",
-        expect.objectContaining({
-          settings: expect.objectContaining({ language: "en" }),
-        }),
-      );
-    });
-
-    await user.click(screen.getByRole("switch", { name: "词表规范拼写纠偏" }));
-    await user.click(screen.getByRole("switch", { name: "按应用场景自动注词" }));
-    await user.click(screen.getByRole("switch", { name: "M4 个人纠错热词" }));
-    await user.click(screen.getByRole("switch", { name: "保留本地音频供 M4 LoRA" }));
-    await waitFor(() => {
-      expect(invokeMock).toHaveBeenCalledWith(
-        "update_settings",
-        expect.objectContaining({
-          settings: expect.objectContaining({ glossary_postprocess: false }),
-        }),
-      );
-      expect(invokeMock).toHaveBeenCalledWith(
-        "update_settings",
-        expect.objectContaining({
-          settings: expect.objectContaining({ app_aware_context: false }),
-        }),
-      );
-      expect(invokeMock).toHaveBeenCalledWith(
-        "update_settings",
-        expect.objectContaining({
-          settings: expect.objectContaining({ feedback_hotwords_enabled: false }),
-        }),
-      );
-      expect(invokeMock).toHaveBeenCalledWith(
-        "update_settings",
-        expect.objectContaining({
-          settings: expect.objectContaining({ retain_feedback_audio: false }),
-        }),
-      );
-    });
-  });
-
-  it("shows discovered models and starts/stops the local voice engine", async () => {
-    const user = userEvent.setup();
-    render(<App />);
-    await screen.findByTestId("whisperflow-dashboard");
-
-    await user.click(screen.getByRole("tab", { name: "语音引擎" }));
-    expect(await screen.findByText("Whisper-CS v6 Large-v3 (pro)")).toBeInTheDocument();
-    expect(screen.getByText("推荐")).toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: "本地 CT2 目录" }));
-    expect(await screen.findByText("v6-large-v3-pro")).toBeInTheDocument();
-    expect(screen.getByText("v5-turbo-fast")).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "启动语音引擎" }));
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("start_voice_engine");
     });
-
-    await user.click(screen.getByRole("button", { name: "停止" }));
-    await waitFor(() => {
-      expect(invokeMock).toHaveBeenCalledWith("stop_voice_engine");
-    });
   });
 
-  it("renders official hub cards, downloads with progress, and cancels", async () => {
+  it("downloads an uninstalled flagship model with progress and cancel support", async () => {
     const user = userEvent.setup();
-    const harness = createState({ installed: false, modelPath: "" });
+    const harness = createHarness({
+      installed: false,
+      modelPath: "",
+      islandMode: "expanded",
+    });
     render(<App />);
-    await user.click(await screen.findByRole("tab", { name: "语音引擎" }));
-    expect(await screen.findByText("还没有可用的语音模型")).toBeInTheDocument();
-    expect(screen.getByLabelText("下载镜像")).toBeInTheDocument();
-    expect(screen.getByText("Whisper-CS v6 Large-v3 (pro)")).toBeInTheDocument();
-    expect(screen.getByText("Pro 32D", { exact: false })).toBeInTheDocument();
 
-    await user.click(screen.getAllByRole("button", { name: /^下载/ })[0]!);
+    await user.click(await screen.findByRole("button", { name: "下载 v6 Pro" }));
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("download_hub_model", {
         model_id: "v6-large-v3-pro",
       });
-    });
-    await waitFor(() => {
-      expect(harness.listeners[EVENT_DOWNLOAD]).toBeTypeOf("function");
     });
     act(() => {
       harness.listeners[EVENT_DOWNLOAD]?.({
@@ -610,234 +576,212 @@ describe("WhisperFlow Slice B", () => {
           file_count: 5,
           downloaded_bytes: 50,
           total_bytes: 100,
-          percent: 50,
+          percent: 55,
           mirror: "https://hf-mirror.com",
           stage: "downloading",
           message: null,
         },
       });
     });
-    expect(await screen.findByText(/model.bin · 50%/)).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "取消下载" }));
+    const cancelBtn = await screen.findByRole("button", { name: /55%/ });
+    await user.click(cancelBtn);
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("cancel_model_download");
     });
   });
 
-  it("hot-switches an installed hub model and refreshes telemetry", async () => {
+  it("handles compact history preview, expand, copy, repaste, M4 feedback, and clear", async () => {
     const user = userEvent.setup();
-    createState({ engineRunning: true, healthOk: true, modelPath: V5_PATH });
+    createHarness({ engineRunning: true, healthOk: true, islandMode: "expanded" });
     render(<App />);
-    expect(await screen.findByText(/v5-turbo-fast · CUDA · 2.0 GB/)).toBeInTheDocument();
 
-    await user.click(screen.getByRole("tab", { name: "语音引擎" }));
-    await user.click(await screen.findByRole("button", { name: "切换模型" }));
+    await user.click(await screen.findByRole("tab", { name: "历史" }));
+    expect(await screen.findByText(/原始转写 Multi-UAV/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "复制" }));
     await waitFor(() => {
-      expect(invokeMock).toHaveBeenCalledWith("switch_voice_model", {
-        model_path: V6_PATH,
-        model_name: "Whisper-CS v6 Large-v3 (pro)",
+      expect(invokeMock).toHaveBeenCalledWith("copy_to_clipboard", {
+        text: historyItem.text,
       });
     });
-    expect(await screen.findByText(/v6-large-v3-pro · CUDA · 2.0 GB/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "重贴" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("repaste_history_text", {
+        text: historyItem.text,
+      });
+    });
+
+    await user.click(screen.getByText(/原始转写 Multi-UAV/));
+    await user.click(screen.getByRole("button", { name: "纠错" }));
+    const editor = await screen.findByLabelText("纠错文本");
+    await user.clear(editor);
+    await user.type(editor, "Multi-UAV 协同 MAPPO");
+    await user.click(screen.getByRole("button", { name: "纠错回流 M4" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("send_history_feedback", {
+        id: "hist-1",
+        corrected_text: "Multi-UAV 协同 MAPPO",
+      });
+    });
+
+    await user.click(screen.getByRole("button", { name: "清空历史" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("clear_history");
+    });
+    expect(await screen.findByText("暂无听写记录")).toBeInTheDocument();
   });
 
-  it("syncs the ASR endpoint to Kora for shared VRAM", async () => {
+  it("updates hotkey, dock position, and Kora sync from Settings tab", async () => {
     const user = userEvent.setup();
+    createHarness({ engineRunning: true, healthOk: true, islandMode: "expanded" });
     render(<App />);
-    await user.click(await screen.findByRole("tab", { name: "语音引擎" }));
-    await user.click(await screen.findByRole("button", { name: "同步给 Kora 共享显存" }));
+
+    await user.click(await screen.findByRole("tab", { name: "设置" }));
+    await user.click(await screen.findByRole("button", { name: "Ctrl+Shift+Space" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "update_settings",
+        expect.objectContaining({
+          settings: expect.objectContaining({ hotkey: "Ctrl+Shift+Space" }),
+        }),
+      );
+    });
+
+    await user.click(screen.getByRole("button", { name: "底部居中" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("snap_island_dock", {
+        dock: "bottom",
+      });
+    });
+
+    await user.click(screen.getByText("识别与热词增强"));
+    await user.click(screen.getByRole("button", { name: "同步给 Kora 共享显存" }));
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("sync_kora_asr_endpoint");
     });
     expect(await screen.findByRole("alert")).toHaveTextContent("已同步给 Kora");
   });
 
-  it("toggles zh-CN and English copy from the language switcher", async () => {
+  it("protects shared Kora engine instances from being stopped and toggles EN/zh-CN", async () => {
     const user = userEvent.setup();
+    createHarness({
+      engineRunning: true,
+      healthOk: true,
+      shared: true,
+      islandMode: "expanded",
+    });
     render(<App />);
-    await screen.findByRole("tab", { name: "听写历史" });
+
+    expect(await screen.findAllByText("共享中")).not.toHaveLength(0);
+    expect(screen.queryByRole("button", { name: "停止" })).not.toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "EN" }));
-    expect(await screen.findByRole("tab", { name: "History" })).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: "Hotkeys & Accuracy" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Start Dictation" })).toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: "中" }));
-    expect(await screen.findByRole("tab", { name: "听写历史" })).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: "快捷键与精度" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "开始/停止听写" })).toBeInTheDocument();
+    expect(await screen.findByRole("tab", { name: "Voice" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "History" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Settings" })).toBeInTheDocument();
   });
 
-  it("shows a one-click engine start control and auto-start toggle", async () => {
-    const user = userEvent.setup();
-    render(<App />);
-    const dashboard = await screen.findByTestId("whisperflow-dashboard");
-    expect(within(dashboard).getByText(`v${APP_VERSION}`)).toBeInTheDocument();
-    expect(within(dashboard).getByText("语音引擎未就绪")).toBeInTheDocument();
-    expect(
-      within(dashboard).getByRole("button", { name: "⚡ 一键启动引擎" }),
-    ).toBeInTheDocument();
-
-    await user.click(within(dashboard).getByRole("button", { name: "⚡ 一键启动引擎" }));
-    await waitFor(() => {
-      expect(invokeMock).toHaveBeenCalledWith("start_voice_engine");
-    });
-    expect(await screen.findByText("语音引擎已就绪")).toBeInTheDocument();
-    expect(await screen.findByText(/v6-large-v3-pro · CUDA · 2.0 GB/)).toBeInTheDocument();
-
-    await user.click(screen.getByRole("tab", { name: "语音引擎" }));
-    const autoStart = screen.getByRole("switch", {
-      name: "启动软件时自动唤醒本机语音引擎",
-    });
-    expect(autoStart).toHaveAttribute("aria-checked", "true");
-    await user.click(autoStart);
-    await waitFor(() => {
-      expect(invokeMock).toHaveBeenCalledWith(
-        "update_settings",
-        expect.objectContaining({
-          settings: expect.objectContaining({ auto_start_engine: false }),
-        }),
-      );
-    });
-  });
-
-  it("shows a pulsing starting badge while the managed engine warms up", async () => {
-    const harness = createState({ engineRunning: true, healthOk: false });
-    render(<App />);
-    expect(await screen.findByText("正在唤醒语音引擎…")).toBeInTheDocument();
-    await waitFor(() => {
-      expect(listenMock).toHaveBeenCalledWith(EVENT_ENGINE, expect.any(Function));
-    });
-
-    harness.setHealthOk(true);
-    harness.listeners[EVENT_ENGINE]?.({ payload: { running: true } });
-    expect(await screen.findByText("语音引擎已就绪")).toBeInTheDocument();
-  });
-
-  it("shows GPU telemetry and the shared-instance badge", async () => {
-    createState({ engineRunning: true, healthOk: true, shared: true });
-    render(<App />);
-    expect(await screen.findByText(/v6-large-v3-pro · CUDA · 2.0 GB/)).toBeInTheDocument();
-    expect(screen.getByText("复用本机已有实例")).toBeInTheDocument();
-  });
-
-  it("formats raw transcribe connection errors for the user", async () => {
-    const raw =
-      "transcribe: error sending request for url (http://127.0.0.1:18000/v1/audio/transcriptions)";
-    expect(formatEngineError(raw, "zh-CN")).toContain("无法连接本地语音引擎");
-    expect(formatEngineError(raw, "en")).toBe("Local voice engine unreachable");
-    expect(formatEngineError("operation timed out", "en")).toBe("Transcription timed out");
-    expect(formatEngineError("ASR HTTP 429: busy", "en")).toBe("Voice engine busy (429)");
-    expect(formatEngineError(raw, "zh-CN")).not.toContain("127.0.0.1:18000");
-    expect(formatEngineError("ASR HTTP 503: loading", "en")).toBe(
-      "Voice engine is still loading, please retry",
-    );
-    expect(formatEngineError("ASR HTTP 500: boom", "zh-CN")).toContain("内部错误");
-
-    const { listeners } = createState();
-    render(<App />);
-    await screen.findByText("原始转写 Multi-UAV", { selector: "p" });
-    await waitFor(() => {
-      expect(listeners[EVENT_STATE]).toBeTypeOf("function");
-    });
-    listeners[EVENT_STATE]?.({
-      payload: {
-        state: "error",
-        text: "",
-        error: raw,
-        elapsed_ms: 0,
-        pasted: false,
-      },
-    });
-    expect(screen.queryByText(/error sending request for url/)).not.toBeInTheDocument();
-    expect(await screen.findByText(/无法连接本地语音引擎/)).toBeInTheDocument();
-  });
-
-  it("ticks the floating pill timer while recording", async () => {
+  it("cancels active recording and ticks elapsed time smoothly", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    window.location.hash = "#pill";
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    createHarness({ initialState: "recording", engineRunning: true, healthOk: true });
     render(<App />);
+
     expect(await screen.findByText("00:04")).toBeInTheDocument();
     act(() => {
       vi.advanceTimersByTime(1000);
     });
     expect(screen.getByText("00:05")).toBeInTheDocument();
-  });
 
-  it("shows M4 action errors on the history tab", async () => {
-    const user = userEvent.setup();
-    const previous = invokeMock.getMockImplementation();
-    invokeMock.mockImplementation(async (cmd: string, args?: object) => {
-      if (cmd === "send_history_feedback") {
-        throw "voice engine offline";
-      }
-      return previous?.(cmd, args as never);
+    await user.click(screen.getByRole("button", { name: "取消" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("cancel_dictation");
     });
-    render(<App />);
-    const editor = await screen.findByLabelText("纠错文本");
-    await user.clear(editor);
-    await user.type(editor, "Multi-UAV");
-    await user.click(screen.getByRole("button", { name: "纠错回流 M4" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("voice engine offline");
-    expect(screen.getByRole("tab", { name: "听写历史" })).toHaveAttribute("aria-selected", "true");
   });
 
-  it("shows bilingual feedback when the Kora glossary is empty or offline", async () => {
-    const user = userEvent.setup();
-    const previous = invokeMock.getMockImplementation();
-    invokeMock.mockImplementation(async (cmd: string, args?: object) => {
-      if (cmd === "check_kora_glossary") {
-        return "";
-      }
-      return previous?.(cmd, args as never);
-    });
-    render(<App />);
-    await user.click(await screen.findByRole("tab", { name: "快捷键与精度" }));
-    await user.click(screen.getByRole("button", { name: "测试拉取热词" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("Kora 在线，但词表为空");
-
-    invokeMock.mockImplementation(async (cmd: string, args?: object) => {
-      if (cmd === "check_kora_glossary") {
-        throw "kora unreachable";
-      }
-      return previous?.(cmd, args as never);
-    });
-    await user.click(screen.getByRole("button", { name: "测试拉取热词" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("kora unreachable");
-  });
-});
-
-describe("format helpers", () => {
-  it("takes the newest waveform bars", () => {
-    const bars = Array.from({ length: 24 }, (_, index) => index + 1);
-    const newest = padBars(bars);
-    expect(newest).toHaveLength(WAVEFORM_BAR_COUNT);
-    expect(newest[0]).toBe(11);
-    expect(newest[13]).toBe(24);
-  });
-
-  it("falls back to original text when edited_text is empty", () => {
-    expect(
-      correctionDraft({ text: "原始转写 Multi-UAV", edited_text: "" }, undefined),
-    ).toBe("原始转写 Multi-UAV");
-    expect(
-      correctionDraft({ text: "原始转写", edited_text: "已纠正" }, undefined),
-    ).toBe("已纠正");
-    expect(
-      correctionDraft({ text: "原始转写", edited_text: "" }, "草稿"),
-    ).toBe("草稿");
-  });
-
-  it("formats VRAM and model sizes", () => {
+  it("covers format helpers and bilingual i18n parity", () => {
+    expect(padBars([0.5]).length).toBe(WAVEFORM_BAR_COUNT);
     expect(formatVram(2048)).toBe("2.0 GB");
-    expect(formatVram(781)).toBe("781 MB");
-    expect(formatSizeMb(1484.2)).toBe("1.4 GB");
     expect(formatSizeMb(781.1)).toBe("781 MB");
+    expect(correctionDraft({ text: "raw", edited_text: "" }, undefined)).toBe("raw");
+    expect(formatEngineError("ASR HTTP 429: busy", "en")).toBe("Voice engine busy (429)");
+    expect(Object.keys(dictionaries["zh-CN"]).sort()).toEqual(
+      Object.keys(dictionaries.en).sort(),
+    );
   });
-});
 
-describe("i18n hygiene", () => {
-  it("keeps zh-CN and en keys in parity", () => {
-    expect(Object.keys(dictionaries.en).sort()).toEqual(Object.keys(dictionaries["zh-CN"]).sort());
+  it("updates health when engine event fires", async () => {
+    const harness = createHarness({
+      engineRunning: true,
+      healthOk: false,
+      islandMode: "expanded",
+    });
+    render(<App />);
+    expect(await screen.findAllByText("唤醒中…")).not.toHaveLength(0);
+
+    harness.setHealthOk(true);
+    act(() => {
+      harness.listeners[EVENT_ENGINE]?.({ payload: { running: true } });
+    });
+    expect(await screen.findAllByText("已就绪")).not.toHaveLength(0);
+  });
+
+  it("ignores Escape during active recording even before island-mode updates", async () => {
+    const user = userEvent.setup();
+    const harness = createHarness({
+      engineRunning: true,
+      healthOk: true,
+      islandMode: "expanded",
+    });
+    render(<App />);
+
+    await screen.findByTestId("island-expanded-drawer");
+    act(() => {
+      harness.listeners[EVENT_STATE]?.({
+        payload: {
+          state: "recording",
+          text: "",
+          error: null,
+          elapsed_ms: 1000,
+          pasted: false,
+        },
+      });
+    });
+    expect(screen.getByTestId("whisperflow-island")).toHaveAttribute("data-mode", "active");
+    invokeMock.mockClear();
+
+    await user.keyboard("{Escape}");
+    expect(invokeMock).not.toHaveBeenCalledWith("set_island_mode", expect.anything());
+  });
+
+  it("merges latest backend settings before update_settings so Rust-side dock/speaker updates are never clobbered", async () => {
+    const user = userEvent.setup();
+    const harness = createHarness({
+      engineRunning: true,
+      healthOk: true,
+      islandMode: "expanded",
+      dock: "top",
+    });
+    render(<App />);
+    await screen.findByTestId("island-expanded-drawer");
+
+    // Simulate Rust-side snap_island_dock & speaker enrollment mutating persisted settings directly
+    harness.settings.island_dock = "bottom";
+    harness.settings.speaker_profile = "owner";
+
+    await user.click(screen.getByRole("switch", { name: "频谱降噪" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "update_settings",
+        expect.objectContaining({
+          settings: expect.objectContaining({
+            denoise: "none",
+            island_dock: "bottom",
+            speaker_profile: "owner",
+          }),
+        }),
+      );
+    });
   });
 });

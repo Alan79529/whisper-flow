@@ -113,7 +113,7 @@ export function formatEngineError(message: string, locale: string): string {
   ) {
     return english
       ? "Local voice engine unreachable"
-      : "无法连接本地语音引擎，请点击「启动引擎」或在语音引擎页检查模型路径";
+      : "无法连接本地语音引擎，请打开灵动岛「模型与语音」启动引擎";
   }
   if (lower.includes("timed out") || /\btimeout\b/.test(lower)) {
     return english ? "Transcription timed out" : "语音转写超时，请稍后重试";
