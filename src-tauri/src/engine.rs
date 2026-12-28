@@ -276,7 +276,7 @@ pub fn format_transcribe_connect_error(locale: &str, asr_url: &str) -> String {
         "Local voice engine unreachable".into()
     } else {
         format!(
-            "无法连接本地语音引擎 ({})，请点击「启动引擎」或在语音引擎页检查模型路径",
+            "无法连接本地语音引擎 ({})，请展开灵动岛「模型与语音」启动引擎",
             asr_host_label(asr_url)
         )
     }

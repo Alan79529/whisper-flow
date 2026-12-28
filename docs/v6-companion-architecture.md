@@ -11,7 +11,7 @@
 WhisperFlow is the **lightweight, industrial-grade desktop companion** for `whisper-cs-asr`. Its sole purpose is to maximize end-user dictation UX and amplify the local speech model's real-world accuracy without UI or architectural bloat:
 
 1. **Flagship-First Onboarding**: Retire all legacy `exp07_dpo_grpo` / `v2_4way` / old path assumptions. Guide users to download official flagship CT2 packs from Hugging Face (`xiaoli1234/whisper-cs-asr`: `v6-large-v3-pro` default + `v5-turbo-fast`) with automatic `hf-mirror.com` fallback, GPU VRAM recommendation, resumable download, and SHA256 verification — or point to any local CT2 model folder / external OpenAI-compatible ASR API.
-2. **Minimal Floating Pill**: Keep the non-focus-stealing `280×64` waveform capsule minimal and distraction-free.
+2. **Apple HIG 4-State Dynamic Island**: Single frameless, transparent, always-on-top `island` window (`156×36` Idle / `320×56` Active & Done Toast / `380×440` Expanded Drawer) anchored at top or bottom center, keeping `focusable = false` outside the user-opened drawer so auto-paste never steals cursor focus.
 3. **Model-Amplifying Software Features**:
    - **In-Place Hot-Switch (`POST /v1/models/switch`)**: Free old model VRAM before loading new weights under `_GpuGate` — zero double-VRAM spike on 8 GB GPUs.
    - **Prompt Budget & Dual-Channel Hotwords**: Merge Kora glossary + M4 feedback hotwords + custom prompt strictly within `<= 220` tokens; pass both `prompt` and `hotwords`, plus `language` (`zh` / `en` / `auto`) and `glossary_postprocess` (Step A toggle).
@@ -42,9 +42,9 @@ WhisperFlow is the **lightweight, industrial-grade desktop companion** for `whis
   - `engine.rs`: Rich `/health` telemetry, `managed_by_self` ownership tracking (shared-instance safe), in-place hot-switch with managed-restart fallback, `/v1/feedback/hotwords` pull, multipart audio+text M4 feedback, Kora `PUT /v1/asr/config` sync.
   - `lib.rs`: Clean Tauri command wiring, foreground context capture at recording start, audio cache persistence.
 - **Frontend (`src/`)**:
-  - Keep `FloatingPill.tsx` (`280×64`) untouched in footprint.
-  - Split `Dashboard.tsx` into focused components: `StatusHeader.tsx`, `ModelHubPanel.tsx`, `DictationSettingsPanel.tsx`, `HistoryPanel.tsx`.
-  - Purge all dead i18n keys, hardcoded `RTX 4060` / `exp07_dpo_grpo` strings, and duplicate error-formatting code.
+  - `DynamicIsland.tsx`: 4-state obsidian frosted glass shell (`Idle`, `Active`, `Toast`, `Expanded`) with Apple spring morphing, top/bottom center drag-to-snap, and `Esc` / outside-blur dismissal.
+  - Modular drawer panels (`src/components/island/`): `IslandVoicePanel.tsx` (dual-flagship `v6 Pro` / `v5 Fast` hot-switch & download, speaker voiceprint quick-enroll, denoise, `:18000` engine control), `IslandHistoryPanel.tsx` (compact preview, expand, copy, re-paste, M4 correction), `IslandSettingsPanel.tsx` (hotkey/trigger, dock snap, paste, folded Kora/mirror/local-model/logs).
+  - Purge all legacy `Dashboard` / `FloatingPill` files, dead i18n keys (enforced by automated Vitest ratchet), hardcoded `RTX 4060` / `exp07_dpo_grpo` strings, and duplicate error-formatting code.
 
 ---
 
