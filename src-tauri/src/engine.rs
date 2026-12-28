@@ -389,6 +389,46 @@ pub fn format_feedback_error(locale: &str) -> String {
     }
 }
 
+pub fn format_speaker_list_error(locale: &str) -> String {
+    if is_english_locale(locale) {
+        "Could not load speaker profiles".into()
+    } else {
+        "无法读取说话人档案列表，请确认语音引擎已启动".into()
+    }
+}
+
+pub fn format_speaker_enroll_error(locale: &str) -> String {
+    if is_english_locale(locale) {
+        "Could not enroll the speaker profile".into()
+    } else {
+        "声纹录入失败，请靠近麦克风后重试".into()
+    }
+}
+
+pub fn format_speaker_delete_error(locale: &str) -> String {
+    if is_english_locale(locale) {
+        "Could not delete the speaker profile".into()
+    } else {
+        "删除说话人档案失败，请稍后重试".into()
+    }
+}
+
+pub fn format_speaker_name_error(locale: &str) -> String {
+    if is_english_locale(locale) {
+        "Speaker name is invalid. Use letters, digits, CJK characters, _ or -.".into()
+    } else {
+        "说话人名称无效，请使用汉字、字母、数字、下划线或短横线".into()
+    }
+}
+
+pub fn format_speaker_missing_error(locale: &str) -> String {
+    if is_english_locale(locale) {
+        "Speaker profile not found".into()
+    } else {
+        "未找到该说话人档案".into()
+    }
+}
+
 pub fn format_transcribe_http_error(status: u16, _body: &str, locale: &str) -> String {
     match status {
         429 => format_transcribe_busy_error(locale),
@@ -899,6 +939,174 @@ pub async fn send_feedback(
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SpeakerProfile {
+    pub name: String,
+    #[serde(default)]
+    pub encoder: Option<String>,
+    #[serde(default)]
+    pub num_clips: Option<u64>,
+    #[serde(default)]
+    pub total_duration_sec: Option<f64>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+}
+
+impl SpeakerProfile {
+    fn named(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            encoder: None,
+            num_clips: None,
+            total_duration_sec: None,
+            created_at: None,
+        }
+    }
+}
+
+fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}'
+    )
+}
+
+pub fn is_safe_speaker_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    !trimmed.is_empty()
+        && !trimmed.contains('/')
+        && !trimmed.contains('\\')
+        && !trimmed.contains("..")
+}
+
+pub fn is_valid_enroll_speaker_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    is_safe_speaker_name(trimmed)
+        && trimmed
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '-' || is_cjk_char(c))
+}
+
+fn encode_path_segment(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.as_bytes() {
+        match *byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*byte as char);
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+pub fn parse_speakers_payload(body: &str) -> Result<Vec<SpeakerProfile>, String> {
+    let value: Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
+    let items = value.get("data").unwrap_or(&value);
+    let array = items
+        .as_array()
+        .ok_or_else(|| "invalid speakers payload".to_string())?;
+    let mut profiles = Vec::new();
+    for item in array {
+        if let Ok(profile) = serde_json::from_value::<SpeakerProfile>(item.clone()) {
+            if !profile.name.trim().is_empty() {
+                profiles.push(profile);
+            }
+        }
+    }
+    Ok(profiles)
+}
+
+fn parse_enrolled_speaker(body: &str, fallback_name: &str) -> SpeakerProfile {
+    match serde_json::from_str::<SpeakerProfile>(body) {
+        Ok(mut profile) => {
+            if profile.name.trim().is_empty() {
+                profile.name = fallback_name.to_string();
+            }
+            profile
+        }
+        Err(_) => SpeakerProfile::named(fallback_name),
+    }
+}
+
+pub async fn list_speakers(asr_url: &str, locale: &str) -> Result<Vec<SpeakerProfile>, String> {
+    let client = http_client_with_timeout(Duration::from_secs(2))
+        .map_err(|_| format_speaker_list_error(locale))?;
+    let endpoint = format!("{}/v1/speakers", trim_slash(asr_url));
+    let resp = match client.get(endpoint).send().await {
+        Ok(resp) => resp,
+        Err(_) => return Err(format_speaker_list_error(locale)),
+    };
+    if !resp.status().is_success() {
+        return Err(format_speaker_list_error(locale));
+    }
+    let body = resp
+        .text()
+        .await
+        .map_err(|_| format_speaker_list_error(locale))?;
+    parse_speakers_payload(&body).map_err(|_| format_speaker_list_error(locale))
+}
+
+pub async fn enroll_speaker_wav(
+    asr_url: &str,
+    name: &str,
+    wav_bytes: Vec<u8>,
+    locale: &str,
+) -> Result<SpeakerProfile, String> {
+    let trimmed = name.trim();
+    if !is_valid_enroll_speaker_name(trimmed) {
+        return Err(format_speaker_name_error(locale));
+    }
+    let client = http_client_with_timeout(Duration::from_secs(30))
+        .map_err(|_| format_speaker_enroll_error(locale))?;
+    let file = reqwest::multipart::Part::bytes(wav_bytes)
+        .file_name("enroll.wav")
+        .mime_str("audio/wav")
+        .map_err(|_| format_speaker_enroll_error(locale))?;
+    let form = reqwest::multipart::Form::new()
+        .text("name", trimmed.to_string())
+        .part("file", file);
+    let endpoint = format!("{}/v1/speakers/enroll", trim_slash(asr_url));
+    let resp = match client.post(endpoint).multipart(form).send().await {
+        Ok(resp) => resp,
+        Err(_) => return Err(format_speaker_enroll_error(locale)),
+    };
+    if !resp.status().is_success() {
+        return Err(format_speaker_enroll_error(locale));
+    }
+    let body = resp
+        .text()
+        .await
+        .map_err(|_| format_speaker_enroll_error(locale))?;
+    Ok(parse_enrolled_speaker(&body, trimmed))
+}
+
+pub async fn delete_speaker(asr_url: &str, name: &str, locale: &str) -> Result<(), String> {
+    let trimmed = name.trim();
+    if !is_safe_speaker_name(trimmed) {
+        return Err(format_speaker_name_error(locale));
+    }
+    let client = http_client_with_timeout(Duration::from_secs(5))
+        .map_err(|_| format_speaker_delete_error(locale))?;
+    let endpoint = format!(
+        "{}/v1/speakers/{}",
+        trim_slash(asr_url),
+        encode_path_segment(trimmed)
+    );
+    let resp = match client.delete(endpoint).send().await {
+        Ok(resp) => resp,
+        Err(_) => return Err(format_speaker_delete_error(locale)),
+    };
+    let status = resp.status().as_u16();
+    if status == 404 {
+        return Err(format_speaker_missing_error(locale));
+    }
+    if !resp.status().is_success() {
+        return Err(format_speaker_delete_error(locale));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1114,5 +1322,83 @@ mod tests {
         assert!(shared.running);
         assert!(!shared.managed_by_self);
         assert!(shared.shared_instance);
+    }
+
+    #[test]
+    fn parse_speakers_payload_reads_data_wrapper_and_raw_array() {
+        let wrapped = r#"{
+            "object": "list",
+            "data": [
+                {
+                    "name": "alice",
+                    "encoder": "cam++",
+                    "num_clips": 2,
+                    "total_duration_sec": 4.5,
+                    "created_at": "2026-01-01T00:00:00Z"
+                },
+                {"name": "bob"}
+            ]
+        }"#;
+        let profiles = parse_speakers_payload(wrapped).unwrap();
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(profiles[0].name, "alice");
+        assert_eq!(profiles[0].encoder.as_deref(), Some("cam++"));
+        assert_eq!(profiles[0].num_clips, Some(2));
+        assert_eq!(profiles[0].total_duration_sec, Some(4.5));
+        assert_eq!(profiles[1].name, "bob");
+        assert!(profiles[1].encoder.is_none());
+
+        let raw = r#"[{"name":"carol","num_clips":1}]"#;
+        let raw_profiles = parse_speakers_payload(raw).unwrap();
+        assert_eq!(raw_profiles.len(), 1);
+        assert_eq!(raw_profiles[0].name, "carol");
+        assert_eq!(raw_profiles[0].num_clips, Some(1));
+        assert!(parse_speakers_payload("{not-json").is_err());
+        assert!(parse_speakers_payload(r#"{"ok":true}"#).is_err());
+    }
+
+    #[test]
+    fn speaker_name_validation_rejects_unsafe_values() {
+        assert!(is_valid_enroll_speaker_name("alice"));
+        assert!(is_valid_enroll_speaker_name(" Owner_1 "));
+        assert!(is_valid_enroll_speaker_name("张三"));
+        assert!(!is_valid_enroll_speaker_name(""));
+        assert!(!is_valid_enroll_speaker_name("   "));
+        assert!(!is_valid_enroll_speaker_name("../bad"));
+        assert!(!is_valid_enroll_speaker_name("a/b"));
+        assert!(!is_valid_enroll_speaker_name(r"a\b"));
+        assert!(!is_valid_enroll_speaker_name("has space"));
+        assert!(is_safe_speaker_name("alice"));
+        assert!(!is_safe_speaker_name(""));
+        assert!(!is_safe_speaker_name("   "));
+        assert!(!is_safe_speaker_name("foo/bar"));
+        assert!(!is_safe_speaker_name("foo..bar"));
+        let partial = parse_enrolled_speaker("{}", "dave");
+        assert_eq!(partial.name, "dave");
+        let named = parse_enrolled_speaker(r#"{"name":"erin","num_clips":3}"#, "fallback");
+        assert_eq!(named.name, "erin");
+        assert_eq!(named.num_clips, Some(3));
+    }
+
+    #[test]
+    fn speaker_errors_are_localized() {
+        assert_eq!(
+            format_speaker_list_error("en"),
+            "Could not load speaker profiles"
+        );
+        assert!(format_speaker_list_error("zh-CN").contains("说话人"));
+        assert!(!format_speaker_list_error("zh-CN").contains("error sending request"));
+        assert_eq!(
+            format_speaker_enroll_error("en"),
+            "Could not enroll the speaker profile"
+        );
+        assert!(format_speaker_enroll_error("zh-CN").contains("声纹"));
+        assert_eq!(
+            format_speaker_delete_error("en"),
+            "Could not delete the speaker profile"
+        );
+        assert!(format_speaker_name_error("zh-CN").contains("名称无效"));
+        assert_eq!(format_speaker_missing_error("en"), "Speaker profile not found");
+        assert_eq!(format_speaker_missing_error("zh-CN"), "未找到该说话人档案");
     }
 }

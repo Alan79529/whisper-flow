@@ -25,6 +25,7 @@ export interface AppSettings {
   hub_repo_id: string;
   preferred_mirror: string;
   retain_feedback_audio: boolean;
+  island_dock: string;
 }
 
 /** Mirrors `src-tauri/src/config.rs` `HistoryItem`. */
@@ -191,6 +192,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   hub_repo_id: DEFAULT_HUB_REPO_ID,
   preferred_mirror: "auto",
   retain_feedback_audio: true,
+  island_dock: "top",
 };
 
 export const IDLE_SNAPSHOT: StateSnapshot = {
