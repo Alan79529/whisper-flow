@@ -52,7 +52,6 @@ pub struct AppState {
     download_cancel: Arc<AtomicBool>,
     active_context: Mutex<context::ForegroundContext>,
     island_ctrl: Mutex<IslandController>,
-    island_window_lock: Mutex<()>,
     island_gen: AtomicU64,
     dialog_open: AtomicBool,
     enrolling_speaker: AtomicBool,
@@ -100,7 +99,6 @@ impl AppState {
             download_cancel: Arc::new(AtomicBool::new(false)),
             active_context: Mutex::new(context::ForegroundContext::default()),
             island_ctrl: Mutex::new(IslandController::default()),
-            island_window_lock: Mutex::new(()),
             island_gen: AtomicU64::new(0),
             dialog_open: AtomicBool::new(false),
             enrolling_speaker: AtomicBool::new(false),
@@ -480,60 +478,64 @@ fn apply_island_mode(app: &AppHandle, target: IslandMode, immediate_shrink: bool
         mode: target,
         dock: dock.clone(),
     };
-    let mut deferred_gen: Option<u64> = None;
 
-    {
-        let _win_guard = lock(&state.island_window_lock);
-        let (gen, was_expanded) = {
-            let mut ctrl = lock(&state.island_ctrl);
-            let gen = state.island_gen.fetch_add(1, Ordering::SeqCst) + 1;
-            let was_expanded = ctrl.transition(target, Instant::now());
-            (gen, was_expanded)
+    let (gen, was_expanded) = {
+        let mut ctrl = lock(&state.island_ctrl);
+        let gen = state.island_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let was_expanded = ctrl.transition(target, Instant::now());
+        (gen, was_expanded)
+    };
+
+    let deferred_collapse = target != IslandMode::Expanded && was_expanded && !immediate_shrink;
+    let app_ui = app.clone();
+    let dock_ui = dock.clone();
+    let _ = app.run_on_main_thread(move || {
+        let state = app_ui.state::<AppState>();
+        if state.island_gen.load(Ordering::SeqCst) != gen {
+            return;
+        }
+        let Some(window) = island_window(&app_ui) else {
+            return;
         };
-
-        if let Some(window) = island_window(app) {
-            if target == IslandMode::Expanded {
-                place_island_window(&window, target, &dock);
-                let _ = window.set_focusable(true);
-                let _ = window.show();
-                let _ = window.set_focus();
-            } else {
-                let _ = window.set_focusable(false);
-                let focused = window.is_focused().unwrap_or(false);
-                if was_expanded && focused && immediate_shrink {
+        if target == IslandMode::Expanded {
+            place_island_window(&window, target, &dock_ui);
+            let _ = window.set_focusable(true);
+            let _ = window.show();
+            let _ = window.set_focus();
+        } else {
+            let _ = window.set_focusable(false);
+            if !deferred_collapse {
+                if was_expanded && window.is_focused().unwrap_or(false) {
                     let _ = window.hide();
-                    place_island_window(&window, target, &dock);
-                    let _ = window.show();
-                } else if was_expanded && !immediate_shrink {
-                    deferred_gen = Some(gen);
-                } else {
-                    place_island_window(&window, target, &dock);
-                    let _ = window.show();
                 }
+                place_island_window(&window, target, &dock_ui);
+                let _ = window.show();
             }
         }
-    }
+    });
 
     emit_island_layout(app, &payload);
 
-    if let Some(gen) = deferred_gen {
+    if deferred_collapse {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(COLLAPSE_SHRINK_DELAY).await;
-            let state = app.state::<AppState>();
-            let _win_guard = lock(&state.island_window_lock);
-            if state.island_gen.load(Ordering::SeqCst) != gen {
-                return;
-            }
-            let mode = lock(&state.island_ctrl).mode;
-            let dock = config::normalize_island_dock(&lock(&state.settings).island_dock);
-            if let Some(window) = island_window(&app) {
-                if window.is_focused().unwrap_or(false) {
-                    let _ = window.hide();
+            let app_ui = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                let state = app_ui.state::<AppState>();
+                if state.island_gen.load(Ordering::SeqCst) != gen {
+                    return;
                 }
-                place_island_window(&window, mode, &dock);
-                let _ = window.show();
-            }
+                let mode = lock(&state.island_ctrl).mode;
+                let dock = config::normalize_island_dock(&lock(&state.settings).island_dock);
+                if let Some(window) = island_window(&app_ui) {
+                    if window.is_focused().unwrap_or(false) {
+                        let _ = window.hide();
+                    }
+                    place_island_window(&window, mode, &dock);
+                    let _ = window.show();
+                }
+            });
         });
     }
 
@@ -1223,10 +1225,6 @@ fn toggle_dictation(app: AppHandle) -> StateSnapshot {
     let island_focused = island_window(&app)
         .and_then(|window| window.is_focused().ok())
         .unwrap_or(false);
-    let expanded = lock(&app.state::<AppState>().island_ctrl).mode == IslandMode::Expanded;
-    if expanded {
-        apply_island_mode(&app, IslandMode::Active, true);
-    }
     toggle_recording(&app, island_focused);
     live_snapshot(&app.state::<AppState>())
 }
@@ -1451,6 +1449,14 @@ async fn repaste_history_text(app: AppHandle, text: String) -> Result<bool, Stri
     }
     apply_island_mode(&app, IslandMode::Idle, true);
     tokio::time::sleep(Duration::from_millis(120)).await;
+    {
+        let state = app.state::<AppState>();
+        let phase = lock(&state.snapshot).state.clone();
+        if !can_repaste_in_phase(&phase) {
+            let locale = lock(&state.settings).locale.clone();
+            return Err(format_repaste_busy_error(&locale));
+        }
+    }
     let (restore, restore_ms) = {
         let state = app.state::<AppState>();
         let settings = lock(&state.settings);
