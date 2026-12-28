@@ -107,6 +107,7 @@ export function DynamicIsland() {
   const pointerStartRef = useRef<{ x: number; y: number } | null>(null);
   const draggingRef = useRef(false);
   const suppressClickRef = useRef(false);
+  const modeMutatedRef = useRef(false);
   settingsRef.current = settings;
 
   const locale = normalizeLocale(settings.locale) as Locale;
@@ -161,6 +162,7 @@ export function DynamicIsland() {
   }, []);
 
   const expandDrawer = useCallback(() => {
+    modeMutatedRef.current = true;
     setLocalIslandMode("expanded");
     void setIslandMode("expanded", true).then((layout) => {
       setLocalIslandMode(layout.mode);
@@ -169,6 +171,7 @@ export function DynamicIsland() {
   }, []);
 
   const collapseDrawer = useCallback(() => {
+    modeMutatedRef.current = true;
     setLocalIslandMode("idle");
     void setIslandMode("idle", false).then((layout) => {
       setLocalIslandMode(layout.mode);
@@ -177,32 +180,41 @@ export function DynamicIsland() {
   }, []);
 
   useEffect(() => {
+    let active = true;
     const pending: Array<Promise<() => void>> = [];
-    void (async () => {
-      const [loaded, layout, stateSnap, items, engStatus, healthStatus, hubSnap, speakerList] =
-        await Promise.all([
-          getSettings(),
-          getIslandLayout(),
-          getDictationState(),
-          getHistory(),
-          getVoiceEngineStatus(),
-          checkAsrHealth(),
-          fetchModelHub(),
-          listSpeakerProfiles(),
-        ]);
+
+    // Load fast local state immediately — never block UI/layout behind external network calls.
+    void Promise.all([
+      getSettings(),
+      getIslandLayout(),
+      getDictationState(),
+      getHistory(),
+      getVoiceEngineStatus(),
+    ]).then(([loaded, layout, stateSnap, items, engStatus]) => {
+      if (!active) return;
       setSettings(loaded);
       settingsRef.current = loaded;
-      setLocalIslandMode(layout.mode);
+      if (!modeMutatedRef.current) {
+        setLocalIslandMode(layout.mode);
+      }
       setDock(
         layout.dock === "bottom" || loaded.island_dock === "bottom" ? "bottom" : "top",
       );
       setSnap(stateSnap);
       setHistory(items);
       setEngine(engStatus);
-      setHealth(healthStatus);
-      setHub(hubSnap);
-      setSpeakers(speakerList);
-    })();
+    });
+
+    // Load slower local HTTP / HF Hub probes independently in background.
+    void checkAsrHealth().then((healthStatus) => {
+      if (active) setHealth(healthStatus);
+    });
+    void fetchModelHub().then((hubSnap) => {
+      if (active) setHub(hubSnap);
+    });
+    void listSpeakerProfiles().then((speakerList) => {
+      if (active) setSpeakers(speakerList);
+    });
 
     pending.push(onState(setSnap));
     pending.push(onHistoryUpdated(() => void refreshHistory()));
@@ -234,6 +246,7 @@ export function DynamicIsland() {
     pending.push(onDownloadProgress(setProgress));
     pending.push(
       onIslandMode((layout) => {
+        modeMutatedRef.current = true;
         setLocalIslandMode(layout.mode);
         const nextDock = layout.dock === "bottom" ? "bottom" : "top";
         setDock(nextDock);
@@ -247,6 +260,7 @@ export function DynamicIsland() {
     );
 
     return () => {
+      active = false;
       pending.forEach((promise) => {
         void promise.then((unlisten) => unlisten());
       });
