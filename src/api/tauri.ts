@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
+  DEFAULT_ISLAND_LAYOUT,
   DEFAULT_SETTINGS,
   DOWN_HEALTH,
   EMPTY_DISCOVER,
@@ -15,8 +16,11 @@ import {
   type GpuInfo,
   type HealthStatus,
   type HistoryItem,
+  type IslandLayoutPayload,
+  type IslandMode,
   type LevelPayload,
   type ModelHubSnapshot,
+  type SpeakerProfile,
   type StateSnapshot,
 } from "../types";
 
@@ -26,6 +30,7 @@ export const EVENT_HISTORY = "whisperflow://history-updated";
 export const EVENT_ENGINE = "whisperflow://engine";
 export const EVENT_LOCALE = "whisperflow://locale";
 export const EVENT_DOWNLOAD = "whisperflow://download-progress";
+export const EVENT_ISLAND_MODE = "whisperflow://island-mode";
 
 async function invokeSafe<T>(
   cmd: string,
@@ -153,6 +158,60 @@ export async function syncKoraAsrEndpoint(): Promise<string> {
   return invoke<string>("sync_kora_asr_endpoint");
 }
 
+export async function getIslandLayout(): Promise<IslandLayoutPayload> {
+  return invokeSafe("get_island_layout", undefined, DEFAULT_ISLAND_LAYOUT);
+}
+
+export async function setIslandMode(
+  mode: IslandMode,
+  immediate?: boolean,
+): Promise<IslandLayoutPayload> {
+  return invokeSafe(
+    "set_island_mode",
+    { mode, immediate: immediate ?? true },
+    { ...DEFAULT_ISLAND_LAYOUT, mode },
+  );
+}
+
+export async function snapIslandDock(
+  dock?: "top" | "bottom",
+): Promise<IslandLayoutPayload> {
+  return invoke<IslandLayoutPayload>("snap_island_dock", {
+    dock: dock ?? null,
+  });
+}
+
+export async function startIslandDragging(): Promise<void> {
+  try {
+    const { getCurrentWindow } = await import("@tauri-apps/api/window");
+    await getCurrentWindow().startDragging();
+  } catch {
+    // No-op in non-Tauri environments (unit tests / browser preview).
+  }
+}
+
+export async function repasteHistoryText(text: string): Promise<boolean> {
+  return invoke<boolean>("repaste_history_text", { text });
+}
+
+export async function listSpeakerProfiles(): Promise<SpeakerProfile[]> {
+  return invokeSafe("list_speaker_profiles", undefined, []);
+}
+
+export async function enrollSpeakerProfile(
+  name: string,
+  durationSecs = 4,
+): Promise<SpeakerProfile> {
+  return invoke<SpeakerProfile>("enroll_speaker_profile", {
+    name,
+    duration_secs: durationSecs,
+  });
+}
+
+export async function deleteSpeakerProfile(name: string): Promise<void> {
+  await invoke("delete_speaker_profile", { name });
+}
+
 async function subscribe<T>(
   event: string,
   handler: (payload: T) => void,
@@ -192,4 +251,10 @@ export function onDownloadProgress(
   handler: (payload: DownloadProgress) => void,
 ): Promise<UnlistenFn> {
   return subscribe(EVENT_DOWNLOAD, handler);
+}
+
+export function onIslandMode(
+  handler: (payload: IslandLayoutPayload) => void,
+): Promise<UnlistenFn> {
+  return subscribe(EVENT_ISLAND_MODE, handler);
 }

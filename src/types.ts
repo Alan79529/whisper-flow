@@ -158,6 +158,24 @@ export interface EngineStatus {
   asr_mode: string;
 }
 
+/** Mirrors `src-tauri/src/lib.rs` `IslandMode`. */
+export type IslandMode = "idle" | "active" | "toast" | "expanded";
+
+/** Mirrors `src-tauri/src/lib.rs` `IslandLayoutPayload`. */
+export interface IslandLayoutPayload {
+  mode: IslandMode;
+  dock: "top" | "bottom" | string;
+}
+
+/** Mirrors `src-tauri/src/engine.rs` `SpeakerProfile`. */
+export interface SpeakerProfile {
+  name: string;
+  encoder: string | null;
+  num_clips: number | null;
+  total_duration_sec: number | null;
+  created_at: string | null;
+}
+
 export type Banner = { kind: "error" | "info"; text: string };
 
 export const APP_VERSION = "0.2.0";
@@ -201,6 +219,11 @@ export const IDLE_SNAPSHOT: StateSnapshot = {
   error: null,
   elapsed_ms: 0,
   pasted: false,
+};
+
+export const DEFAULT_ISLAND_LAYOUT: IslandLayoutPayload = {
+  mode: "idle",
+  dock: "top",
 };
 
 export const EMPTY_GPU: GpuInfo = {
