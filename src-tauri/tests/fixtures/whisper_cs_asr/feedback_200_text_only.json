@@ -1,0 +1,12 @@
+{
+  "record_id": "fb_20261230T051300654321Z_e5f6a7b8",
+  "created_at": "2026-12-30T05:13:00.654321Z",
+  "speaker_profile": null,
+  "domain": "",
+  "asr_raw": "我们用突优化做MAPO",
+  "user_corrected": "我们用凸优化做MAPPO",
+  "diff_terms": ["凸优化", "MAPPO"],
+  "prompt_used": "",
+  "audio_path": null,
+  "duration_sec": null
+}

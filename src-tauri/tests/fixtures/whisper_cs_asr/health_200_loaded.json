@@ -1,0 +1,14 @@
+{
+  "loaded": true,
+  "model": "v6-large-v3-pro",
+  "model_path": "D:\\hf_cache\\exported\\v6\\v6-large-v3-pro\\ct2_int8_fp16",
+  "device": "cuda",
+  "compute_type": "int8_float16",
+  "vram_mb": 2040.5,
+  "vram_scope": "device",
+  "vram_source": "nvml",
+  "pid": 14820,
+  "cold_start_sec": 1.42,
+  "speaker_encoder": "cam++",
+  "uptime_sec": 128.645
+}
