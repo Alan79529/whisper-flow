@@ -726,8 +726,128 @@ fn is_word_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-fn file_contains_fn(source: &str, fn_name: &str) -> bool {
-    let chars: Vec<char> = source.chars().collect();
+fn is_rust_test_attr(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with("#[test]") || trimmed.starts_with("#[tokio::test]")
+}
+
+fn is_other_rust_attr(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with("#[") && !is_rust_test_attr(trimmed)
+}
+
+fn is_fn_qualifier_prefix(prefix: &str) -> bool {
+    let mut rest = prefix.trim();
+    if rest.is_empty() {
+        return true;
+    }
+    loop {
+        rest = rest.trim();
+        if rest.is_empty() {
+            return true;
+        }
+        if let Some(after_pub) = rest.strip_prefix("pub") {
+            rest = after_pub.trim();
+            if let Some(after_paren) = rest.strip_prefix('(') {
+                let Some(end) = after_paren.find(')') else {
+                    return false;
+                };
+                rest = after_paren[end + 1..].trim();
+            }
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("async") {
+            if after.chars().next().is_none_or(|ch| !is_ident_char(ch)) {
+                rest = after;
+                continue;
+            }
+        }
+        if let Some(after) = rest.strip_prefix("const") {
+            if after.chars().next().is_none_or(|ch| !is_ident_char(ch)) {
+                rest = after;
+                continue;
+            }
+        }
+        if let Some(after) = rest.strip_prefix("unsafe") {
+            if after.chars().next().is_none_or(|ch| !is_ident_char(ch)) {
+                rest = after;
+                continue;
+            }
+        }
+        if let Some(after) = rest.strip_prefix("default") {
+            if after.chars().next().is_none_or(|ch| !is_ident_char(ch)) {
+                rest = after;
+                continue;
+            }
+        }
+        return false;
+    }
+}
+
+fn is_attr_continuation_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed == "]" || trimmed == ")]" || trimmed == ")" || trimmed.ends_with(")]")
+}
+
+fn preceding_non_empty_lines<'a>(lines: &[&'a str], fn_line: usize, limit: usize) -> Vec<&'a str> {
+    let mut collected = Vec::new();
+    let mut idx = fn_line;
+    while idx > 0 && collected.len() < limit {
+        idx -= 1;
+        if !lines[idx].trim().is_empty() {
+            collected.push(lines[idx]);
+        }
+    }
+    collected
+}
+
+fn line_has_test_attr(line: &str) -> bool {
+    is_rust_test_attr(line) || line.contains("#[test]") || line.contains("#[tokio::test]")
+}
+
+fn fn_is_preceded_by_test_attr(stripped: &str, fn_char_index: usize) -> bool {
+    let prefix: String = stripped.chars().take(fn_char_index).collect();
+    let fn_line = prefix.chars().filter(|ch| *ch == '\n').count();
+    let lines: Vec<&str> = stripped.lines().collect();
+    if fn_line >= lines.len() {
+        return false;
+    }
+
+    let same_line_prefix = lines[fn_line]
+        .find("fn")
+        .map(|fn_pos| &lines[fn_line][..fn_pos])
+        .unwrap_or("");
+    if line_has_test_attr(same_line_prefix) {
+        return true;
+    }
+    if !is_fn_qualifier_prefix(same_line_prefix) {
+        return false;
+    }
+
+    let mut idx = fn_line;
+    while idx > 0 {
+        idx -= 1;
+        let trimmed = lines[idx].trim();
+        if trimmed.is_empty() || is_attr_continuation_line(trimmed) {
+            continue;
+        }
+        if line_has_test_attr(trimmed) {
+            return true;
+        }
+        if is_other_rust_attr(trimmed) || is_fn_qualifier_prefix(trimmed) {
+            continue;
+        }
+        break;
+    }
+
+    preceding_non_empty_lines(&lines, fn_line, 3)
+        .iter()
+        .any(|line| line_has_test_attr(line))
+}
+
+fn file_contains_test_fn(source: &str, fn_name: &str) -> bool {
+    let stripped = strip_rust_comments(source);
+    let chars: Vec<char> = stripped.chars().collect();
     let mut i = 0;
     while i < chars.len() {
         if starts_with_at(&chars, i, "fn")
@@ -739,7 +859,10 @@ fn file_contains_fn(source: &str, fn_name: &str) -> bool {
             let mut cursor = skip_ws(&chars, i + 2);
             if let Some((name, next)) = parse_ident(&chars, cursor) {
                 cursor = skip_ws(&chars, next);
-                if name == fn_name && chars.get(cursor) == Some(&'(') {
+                if name == fn_name
+                    && chars.get(cursor) == Some(&'(')
+                    && fn_is_preceded_by_test_attr(&stripped, i)
+                {
                     return true;
                 }
             }
@@ -747,6 +870,66 @@ fn file_contains_fn(source: &str, fn_name: &str) -> bool {
         i += 1;
     }
     false
+}
+
+fn parse_rule_id(row: &str) -> Option<String> {
+    let start = row.find("**R")?;
+    let rest = &row[start + 2..];
+    let mut chars = rest.chars();
+    if chars.next() != Some('R') {
+        return None;
+    }
+    let mut id = String::from("R");
+    let mut saw_digit = false;
+    for ch in chars {
+        if ch.is_ascii_digit() {
+            id.push(ch);
+            saw_digit = true;
+        } else {
+            break;
+        }
+    }
+    saw_digit.then_some(id)
+}
+
+fn split_markdown_table_columns(row: &str) -> Vec<String> {
+    row.split('|').map(|col| col.trim().to_string()).collect()
+}
+
+fn token_is_valid_enforcer(root: &Path, token: &str) -> bool {
+    if token.contains("::") {
+        let Some((file_path, test_fn)) = token.split_once("::") else {
+            return false;
+        };
+        let path = root.join(file_path);
+        if !path.is_file() {
+            return false;
+        }
+        let source = read_to_string(&path);
+        file_contains_test_fn(&source, test_fn)
+    } else if looks_like_repo_path(token) {
+        root.join(token).exists()
+    } else {
+        false
+    }
+}
+
+fn direct_rs_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let entries = fs::read_dir(dir).unwrap_or_else(|err| {
+        panic!("failed to read {}: {err}", dir.display());
+    });
+    for entry in entries {
+        let entry = entry.unwrap_or_else(|err| {
+            panic!("failed to read entry in {}: {err}", dir.display());
+        });
+        let path = entry.path();
+        if path.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+            files.push(path);
+        }
+    }
+    files.sort();
+    files
 }
 
 fn extract_markdown_links(source: &str) -> Vec<String> {
@@ -851,6 +1034,42 @@ fn rules_matrix_references_existing_paths_and_tests() {
         "docs/rules.md Section 1 must not contain TBD/TODO placeholders"
     );
 
+    let mut rule_ids = Vec::new();
+    let mut seen_rule_ids = BTreeSet::new();
+    for line in section1.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("| **R") {
+            continue;
+        }
+        let rule_id = parse_rule_id(trimmed)
+            .unwrap_or_else(|| panic!("failed to parse rule ID from matrix row: {trimmed}"));
+        assert!(
+            seen_rule_ids.insert(rule_id.clone()),
+            "docs/rules.md Section 1 contains duplicate rule ID {rule_id}"
+        );
+        rule_ids.push(rule_id.clone());
+
+        let columns = split_markdown_table_columns(trimmed);
+        assert!(
+            columns.len() >= 5,
+            "matrix row {rule_id} must have Rule, Guardrail, Automated Enforcer, and Gate columns"
+        );
+        let enforcer = &columns[3];
+        let has_valid_enforcer = extract_backticked_tokens(enforcer)
+            .iter()
+            .any(|token| token_is_valid_enforcer(&root, token));
+        assert!(
+            has_valid_enforcer,
+            "matrix row {rule_id} Automated Enforcer column must contain at least one backticked valid repo path or path::test_fn token"
+        );
+    }
+
+    let expected_rule_ids: BTreeSet<String> = (1..=14).map(|n| format!("R{n}")).collect();
+    assert_eq!(
+        seen_rule_ids, expected_rule_ids,
+        "docs/rules.md Section 1 must list exactly R1..=R14 with no missing rows; found {rule_ids:?}"
+    );
+
     let mut validated = BTreeSet::new();
     for token in extract_backticked_tokens(section1) {
         if token.contains("::") {
@@ -864,8 +1083,8 @@ fn rules_matrix_references_existing_paths_and_tests() {
             );
             let source = read_to_string(&path);
             assert!(
-                file_contains_fn(&source, test_fn),
-                "rules matrix references missing fn {test_fn} in {file_path}"
+                file_contains_test_fn(&source, test_fn),
+                "rules matrix references missing #[test]/#[tokio::test] fn {test_fn} in {file_path}"
             );
             validated.insert(token);
         } else if looks_like_repo_path(&token) {
@@ -918,21 +1137,27 @@ fn repo_docs_links_resolve_locally() {
 #[test]
 fn safety_and_hygiene_invariants() {
     let root = repo_root();
-    for relative in [
-        "src-tauri/src/lib.rs",
-        "src-tauri/src/bin/whisper-flow-doctor.rs",
-        "src-tauri/tests/http_contracts.rs",
-        "src-tauri/tests/doctor_checks.rs",
-        "src-tauri/tests/repo_contracts.rs",
-    ] {
-        let source = read_to_string(&root.join(relative));
+    let tests_dir = root.join("src-tauri/tests");
+    let test_files = direct_rs_files(&tests_dir);
+    assert!(
+        test_files.len() >= 4,
+        "src-tauri/tests must contain at least 4 .rs files so the forbid(unsafe_code) check cannot pass vacuously, found {}",
+        test_files.len()
+    );
+
+    let mut forbid_targets = test_files;
+    forbid_targets.push(root.join("src-tauri/src/lib.rs"));
+    forbid_targets.push(root.join("src-tauri/src/bin/whisper-flow-doctor.rs"));
+    for path in &forbid_targets {
+        let source = strip_rust_comments(&read_to_string(path));
         assert!(
             source.contains("#![forbid(unsafe_code)]"),
-            "{relative} must contain #![forbid(unsafe_code)]"
+            "{} must contain #![forbid(unsafe_code)]",
+            path.display()
         );
     }
 
-    let engine = read_to_string(&root.join("src-tauri/src/engine.rs"));
+    let engine = strip_rust_comments(&read_to_string(&root.join("src-tauri/src/engine.rs")));
     for needle in [".no_proxy()", "PROXY_ENV_KEYS", "CREATE_NO_WINDOW"] {
         assert!(
             engine.contains(needle),
@@ -940,7 +1165,7 @@ fn safety_and_hygiene_invariants() {
         );
     }
 
-    let models = read_to_string(&root.join("src-tauri/src/models.rs"));
+    let models = strip_rust_comments(&read_to_string(&root.join("src-tauri/src/models.rs")));
     assert!(
         models.contains("CREATE_NO_WINDOW"),
         "src-tauri/src/models.rs must contain CREATE_NO_WINDOW"
@@ -959,5 +1184,29 @@ fn safety_and_hygiene_invariants() {
             gitignore_has_entry(&gitignore, entry),
             ".gitignore must contain a line for {entry}"
         );
+    }
+
+    if let Ok(output) = std::process::Command::new("git")
+        .args([
+            "ls-files",
+            "--",
+            "target",
+            "dist",
+            "node_modules",
+            "release-artifacts",
+            ".playwright-mcp",
+            ".env",
+            "_cursor_*",
+        ])
+        .current_dir(&root)
+        .output()
+    {
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stdout.trim().is_empty(),
+                "ignored runtime-bloat paths must stay untracked, but git ls-files reported:\n{stdout}"
+            );
+        }
     }
 }

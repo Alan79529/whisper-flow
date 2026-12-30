@@ -26,11 +26,11 @@ WhisperFlow is a lean, standalone **Windows Superwhisper-style Global Hotkey Flo
 
 ## Core Non-Negotiable Guardrails (Summary of `docs/rules.md`)
 - **Zero Unsafe Rust**: Keep `#![forbid(unsafe_code)]` in `src-tauri/src/lib.rs`, the doctor CLI, and contract test suites; 0 `clippy -D warnings`.
-- **Never Steal Cursor Focus**: The single `island` window must stay `focusable: false` in `idle` / `active` / `toast` modes with tight physical bounds (zero oversized transparent click-blocker), enable focus ONLY in user-triggered `expanded` drawer mode, and cleanly return focus on collapse (`Esc`, outside blur, or dictation start).
+- **Never Steal Cursor Focus**: The single `island` window must stay `focusable: false` in `idle` / `active` / `toast` modes with tight physical bounds (zero oversized transparent click-blocker), enable focus ONLY in user-triggered `expanded` drawer mode, serialize native window ops via `run_on_main_thread` with zero locks held across Win32 calls, and cleanly return focus on collapse (`Esc`, outside blur, or dictation start).
 - **Zero-Friction Engine Wake & Shared-Instance Safety**: Reuse an already-running local `whisper-cs-asr` server (never spawn duplicates or kill externally owned instances on exit); lazily auto-wake managed engine during dictation so the first recording is never dropped.
 - **Safe Proxy Boundaries**: Loopback HTTP (`127.0.0.1`) MUST call `.no_proxy()`; external HF/mirror downloads respect system proxy and fall back cleanly to `hf-mirror.com`.
 - **No Raw Developer Errors**: Translate all network/HTTP/download errors into friendly localized Chinese/English messages in the UI.
-- **Clean Shutdown**: Closing `island` collapses to the quiet Idle capsule; exiting via System Tray (`RunEvent::Exit`) terminates only WhisperFlow-owned child processes cleanly (no VRAM leaks).
+- **Clean Shutdown**: Closing `island` collapses to the quiet Idle capsule; Tray left-click toggles `expanded ↔ idle` (blocked during active recording); exiting via System Tray (`RunEvent::Exit`) terminates only WhisperFlow-owned child processes cleanly (no VRAM leaks).
 - **Tauri Command Parity**: Rust generate-handler names and `rename_all = "snake_case"` wire keys must match `src/api/tauri.ts` 1-to-1.
 - **Rules Matrix Integrity**: Every path and `path::fn_name` in `docs/rules.md` Section 1 must exist; no `TBD`/`TODO` placeholders.
 

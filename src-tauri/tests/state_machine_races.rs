@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Deterministic race and interleaving coverage for `whisper_flow_lib::state_machine`.
 //!
 //! These tests drive the pure state machine with explicit `now_ms` values and
