@@ -1,0 +1,4 @@
+{
+  "asr_server_url": "http://127.0.0.1:18000",
+  "asr_ws_url": "ws://127.0.0.1:18000/v1/audio/stream"
+}

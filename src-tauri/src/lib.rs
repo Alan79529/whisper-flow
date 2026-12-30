@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
 mod audio;
-mod config;
-mod context;
-mod engine;
+pub mod config;
+pub mod context;
+pub mod engine;
 mod models;
 mod paste;
 
