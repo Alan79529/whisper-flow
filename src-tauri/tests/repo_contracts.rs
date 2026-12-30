@@ -728,7 +728,9 @@ fn is_word_byte(byte: u8) -> bool {
 
 fn is_rust_test_attr(line: &str) -> bool {
     let trimmed = line.trim();
-    trimmed.starts_with("#[test]") || trimmed.starts_with("#[tokio::test]")
+    trimmed == "#[test]"
+        || trimmed == "#[tokio::test]"
+        || (trimmed.starts_with("#[tokio::test(") && trimmed.ends_with(")]"))
 }
 
 fn is_other_rust_attr(line: &str) -> bool {
@@ -789,20 +791,21 @@ fn is_attr_continuation_line(line: &str) -> bool {
     trimmed == "]" || trimmed == ")]" || trimmed == ")" || trimmed.ends_with(")]")
 }
 
-fn preceding_non_empty_lines<'a>(lines: &[&'a str], fn_line: usize, limit: usize) -> Vec<&'a str> {
-    let mut collected = Vec::new();
-    let mut idx = fn_line;
-    while idx > 0 && collected.len() < limit {
-        idx -= 1;
-        if !lines[idx].trim().is_empty() {
-            collected.push(lines[idx]);
-        }
+fn same_line_has_test_attr_prefix(same_line_prefix: &str) -> bool {
+    let rest = same_line_prefix.trim();
+    if let Some(after) = rest
+        .strip_prefix("#[test]")
+        .or_else(|| rest.strip_prefix("#[tokio::test]"))
+    {
+        return is_fn_qualifier_prefix(after.trim());
     }
-    collected
-}
-
-fn line_has_test_attr(line: &str) -> bool {
-    is_rust_test_attr(line) || line.contains("#[test]") || line.contains("#[tokio::test]")
+    if let Some(after) = rest.strip_prefix("#[tokio::test(") {
+        let Some(end) = after.find(")]") else {
+            return false;
+        };
+        return is_fn_qualifier_prefix(after[end + 2..].trim());
+    }
+    false
 }
 
 fn fn_is_preceded_by_test_attr(stripped: &str, fn_char_index: usize) -> bool {
@@ -813,11 +816,12 @@ fn fn_is_preceded_by_test_attr(stripped: &str, fn_char_index: usize) -> bool {
         return false;
     }
 
-    let same_line_prefix = lines[fn_line]
-        .find("fn")
-        .map(|fn_pos| &lines[fn_line][..fn_pos])
-        .unwrap_or("");
-    if line_has_test_attr(same_line_prefix) {
+    let fn_col = prefix
+        .rsplit_once('\n')
+        .map(|(_, tail)| tail.len())
+        .unwrap_or(prefix.len());
+    let same_line_prefix = lines[fn_line].get(..fn_col).unwrap_or("");
+    if same_line_has_test_attr_prefix(same_line_prefix) {
         return true;
     }
     if !is_fn_qualifier_prefix(same_line_prefix) {
@@ -828,21 +832,22 @@ fn fn_is_preceded_by_test_attr(stripped: &str, fn_char_index: usize) -> bool {
     while idx > 0 {
         idx -= 1;
         let trimmed = lines[idx].trim();
-        if trimmed.is_empty() || is_attr_continuation_line(trimmed) {
+        if trimmed.is_empty() {
             continue;
         }
-        if line_has_test_attr(trimmed) {
+        if is_rust_test_attr(trimmed) {
             return true;
         }
-        if is_other_rust_attr(trimmed) || is_fn_qualifier_prefix(trimmed) {
+        if is_other_rust_attr(trimmed)
+            || is_fn_qualifier_prefix(trimmed)
+            || (!trimmed.starts_with("#[") && is_attr_continuation_line(trimmed))
+        {
             continue;
         }
-        break;
+        return false;
     }
 
-    preceding_non_empty_lines(&lines, fn_line, 3)
-        .iter()
-        .any(|line| line_has_test_attr(line))
+    false
 }
 
 fn file_contains_test_fn(source: &str, fn_name: &str) -> bool {
@@ -1151,8 +1156,10 @@ fn safety_and_hygiene_invariants() {
     for path in &forbid_targets {
         let source = strip_rust_comments(&read_to_string(path));
         assert!(
-            source.contains("#![forbid(unsafe_code)]"),
-            "{} must contain #![forbid(unsafe_code)]",
+            source
+                .lines()
+                .any(|line| line.trim() == "#![forbid(unsafe_code)]"),
+            "{} must declare #![forbid(unsafe_code)] as a standalone crate attribute",
             path.display()
         );
     }
@@ -1209,4 +1216,27 @@ fn safety_and_hygiene_invariants() {
             );
         }
     }
+}
+
+#[test]
+fn test_attr_matcher_rejects_adjacent_helpers_and_accepts_real_tests() {
+    let sample = r##"
+#[test]
+fn real_test() {}
+
+fn adjacent_helper() {}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn param_tokio_test() {}
+
+fn spoof_after_string() {
+    let _s = "#[test]";
+}
+fn not_a_test() {}
+"##;
+    assert!(file_contains_test_fn(sample, "real_test"));
+    assert!(file_contains_test_fn(sample, "param_tokio_test"));
+    assert!(!file_contains_test_fn(sample, "adjacent_helper"));
+    assert!(!file_contains_test_fn(sample, "spoof_after_string"));
+    assert!(!file_contains_test_fn(sample, "not_a_test"));
 }
