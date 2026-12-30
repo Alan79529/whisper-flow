@@ -3,10 +3,19 @@ name = "whisper-flow"
 version = "0.2.0"
 description = "WhisperFlow desktop dictation"
 edition = "2021"
+default-run = "whisper-flow"
 
 [lib]
 name = "whisper_flow_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "whisper-flow"
+path = "src/main.rs"
+
+[[bin]]
+name = "whisper-flow-doctor"
+path = "src/bin/whisper-flow-doctor.rs"
 
 [lints.rust]
 linker_messages = "allow"

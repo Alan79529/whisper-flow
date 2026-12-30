@@ -3,8 +3,9 @@
 mod audio;
 pub mod config;
 pub mod context;
+pub mod doctor;
 pub mod engine;
-mod models;
+pub mod models;
 mod paste;
 
 use std::path::Path;
@@ -1779,6 +1780,28 @@ async fn sync_kora_asr_endpoint(app: AppHandle) -> Result<String, String> {
     engine::sync_kora_asr_url(&kora_url, &asr_url, &locale).await
 }
 
+#[tauri::command(rename_all = "snake_case")]
+async fn run_doctor(
+    app: AppHandle,
+    skip_sha256: Option<bool>,
+) -> Result<doctor::DoctorReport, String> {
+    let (settings, paths) = {
+        let state = app.state::<AppState>();
+        let settings = lock(&state.settings).clone();
+        let paths = state.paths.clone();
+        (settings, paths)
+    };
+    Ok(doctor::run_doctor(
+        &settings,
+        &paths,
+        doctor::DoctorOptions {
+            skip_sha256: skip_sha256.unwrap_or(false),
+            locale_override: None,
+        },
+    )
+    .await)
+}
+
 fn intercept_island_events(window: &Window, event: &WindowEvent) {
     if window.label() != ISLAND_WINDOW_LABEL {
         return;
@@ -1880,7 +1903,8 @@ pub fn run() {
             repaste_history_text,
             list_speaker_profiles,
             enroll_speaker_profile,
-            delete_speaker_profile
+            delete_speaker_profile,
+            run_doctor
         ])
         .build(tauri::generate_context!())
         .expect("error while building WhisperFlow");

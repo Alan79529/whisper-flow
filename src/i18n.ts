@@ -107,6 +107,16 @@ const zhCN = {
   settingsIslandSection: "灵动岛与粘贴",
   settingsAccuracySection: "识别与热词增强",
   settingsAdvancedSection: "模型目录与高级配置",
+  settingsDiagnosticsSection: "本地自检诊断",
+  runDiagnostics: "一键自检",
+  runningDiagnostics: "正在自检…",
+  copyDiagnosticReport: "复制诊断报告",
+  copiedDiagnosticReport: "已复制报告 ✓",
+  diagnosticsFailed: "本地自检执行失败",
+  diagnosticsIdleHint: "检查麦克风、端口代理、GPU、模型校验与存储健康",
+  diagPass: "正常",
+  diagWarn: "提醒",
+  diagFail: "异常",
   activeBadgeShort: "使用中",
 };
 
@@ -217,6 +227,16 @@ const en: Record<keyof typeof zhCN, string> = {
   settingsIslandSection: "Island & Paste",
   settingsAccuracySection: "Accuracy & Glossary",
   settingsAdvancedSection: "Models & Advanced",
+  settingsDiagnosticsSection: "Local Diagnostics",
+  runDiagnostics: "Run Diagnostics",
+  runningDiagnostics: "Checking…",
+  copyDiagnosticReport: "Copy Report",
+  copiedDiagnosticReport: "Report Copied ✓",
+  diagnosticsFailed: "Diagnostics failed",
+  diagnosticsIdleHint: "Check mic, proxy, GPU, model checksum, and storage",
+  diagPass: "Pass",
+  diagWarn: "Warn",
+  diagFail: "Fail",
   activeBadgeShort: "Active",
 };
 

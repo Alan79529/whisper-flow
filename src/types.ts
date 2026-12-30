@@ -176,6 +176,30 @@ export interface SpeakerProfile {
   created_at: string | null;
 }
 
+/** Mirrors `src-tauri/src/doctor.rs` `DoctorStatus`. */
+export type DoctorStatus = "pass" | "warn" | "fail";
+
+/** Mirrors `src-tauri/src/doctor.rs` `DoctorCheck`. */
+export interface DoctorCheck {
+  id: string;
+  status: DoctorStatus;
+  title: string;
+  summary: string;
+  hint: string | null;
+}
+
+/** Mirrors `src-tauri/src/doctor.rs` `DoctorReport`. */
+export interface DoctorReport {
+  version: string;
+  locale: string;
+  generated_at: string;
+  overall: DoctorStatus;
+  pass_count: number;
+  warn_count: number;
+  fail_count: number;
+  checks: DoctorCheck[];
+}
+
 export type Banner = { kind: "error" | "info"; text: string };
 
 export const APP_VERSION = "0.2.0";
