@@ -115,7 +115,12 @@ WhisperFlow 将原生桌面交互与本地 GPU 推理清晰解耦为四层（`#!
 
 ## 30 秒极速上手
 
-1. **安装**：下载运行 `WhisperFlow_0.2.0_x64-setup.exe`（仅 `3.40 MiB`），或按下方命令从源码编译。
+1. **安装**：从 [GitHub Releases](https://github.com/Alan79529/whisper-flow/releases) 下载 `WhisperFlow_0.2.0_x64-setup.exe`（附带 `SHA256SUMS.txt` 校验）。发布 `v*` 标签后，`release.yml` 会自动把真实校验值同步到 `bucket/whisper-flow.json`，随后可通过 [Scoop](https://scoop.sh) 安装：
+   ```powershell
+   scoop bucket add whisper-flow https://github.com/Alan79529/whisper-flow
+   scoop install whisper-flow/whisper-flow
+   ```
+   或按下方命令从源码编译。
 2. **下载旗舰模型**：点击屏幕顶部居中的安静 **`156×36`** 灵动岛胶囊 → 在 **模型与语音** 中一键下载 **`v6 Pro`**（6 GB+ 显存推荐）或 **`v5 Fast`**（4–6 GB 显存），国内自动走 `hf-mirror.com` 加速。
 3. **随时开口听写**：把光标放在任意窗口（VS Code、Cursor、浏览器、Notion、微信等），按下 **`Alt+Space`**（可改 `F9` / `Ctrl+Shift+Space`，支持按一下切换或长按说话），说完自动本地转写、精准粘贴到光标处并恢复原剪贴板。
 
@@ -176,8 +181,17 @@ cd ..
 # 4. 本地开发模式运行
 npx --yes @tauri-apps/cli@2 dev
 
-# 5. 构建 Windows Release 可执行文件与 NSIS 安装包
-npx --yes @tauri-apps/cli@2 build
+# 5. 构建 Windows Release 安装包与独立诊断 CLI
+npx --yes @tauri-apps/cli@2 build --bundles nsis
+cargo build --release --manifest-path src-tauri/Cargo.toml --bin whisper-flow-doctor
+
+# 6. 打标签前执行本地自检与实机产物冒烟验证
+src-tauri\target\release\whisper-flow-doctor.exe --json --skip-sha256
+pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/smoke-release.ps1 -StageFromTarget
+
+# 7. 从已发布的 GitHub Release 下载 SHA256SUMS.txt 后同步 Scoop 清单校验值
+gh release download v0.2.0 -p SHA256SUMS.txt
+pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/update-scoop-manifest.ps1 -Version 0.2.0 -ChecksumsPath SHA256SUMS.txt
 ```
 
 ### 本地持久化目录

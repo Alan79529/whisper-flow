@@ -1,0 +1,306 @@
+name: Release (Windows)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-windows:
+    name: Build, Smoke Verify & Release (Windows x64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      is_draft: ${{ steps.version.outputs.is_draft }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify version parity across manifests and tag
+        id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $pkgVersion = (Get-Content -Raw "package.json" | ConvertFrom-Json).version.Trim()
+          $tauriVersion = (Get-Content -Raw "src-tauri/tauri.conf.json" | ConvertFrom-Json).version.Trim()
+          $scoopVersion = (Get-Content -Raw "bucket/whisper-flow.json" | ConvertFrom-Json).version.Trim()
+
+          $cargoRaw = Get-Content -Raw "src-tauri/Cargo.toml"
+          $pkgSection = [regex]::Match($cargoRaw, '(?ms)^\[package\]\s*(.*?)(?=^\[|\z)')
+          if (-not $pkgSection.Success) {
+            throw "Could not find [package] section in src-tauri/Cargo.toml"
+          }
+          $cargoMatch = [regex]::Match($pkgSection.Groups[1].Value, '(?m)^version\s*=\s*"([^"]+)"')
+          if (-not $cargoMatch.Success) {
+            throw "Could not parse version in src-tauri/Cargo.toml"
+          }
+          $cargoVersion = $cargoMatch.Groups[1].Value.Trim()
+
+          $typesRaw = Get-Content -Raw "src/types.ts"
+          $typesMatch = [regex]::Match($typesRaw, 'export\s+const\s+APP_VERSION\s*=\s*"([^"]+)"')
+          if (-not $typesMatch.Success) {
+            throw "Could not parse APP_VERSION in src/types.ts"
+          }
+          $typesVersion = $typesMatch.Groups[1].Value.Trim()
+
+          Write-Host "package.json:              $pkgVersion"
+          Write-Host "src-tauri/Cargo.toml:      $cargoVersion"
+          Write-Host "src-tauri/tauri.conf:      $tauriVersion"
+          Write-Host "src/types.ts:              $typesVersion"
+          Write-Host "bucket/whisper-flow.json:  $scoopVersion"
+
+          if (($pkgVersion -ne $cargoVersion) -or ($pkgVersion -ne $tauriVersion) -or ($pkgVersion -ne $typesVersion) -or ($pkgVersion -ne $scoopVersion)) {
+            throw "Version mismatch across package.json ($pkgVersion), Cargo.toml ($cargoVersion), tauri.conf.json ($tauriVersion), src/types.ts ($typesVersion), and bucket/whisper-flow.json ($scoopVersion)."
+          }
+
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          $expectedTag = "v$pkgVersion"
+          if ($env:EVENT_NAME -eq "workflow_dispatch") {
+            $releaseTag = "v$pkgVersion-draft-$($env:RUN_ID)"
+            $isDraft = "true"
+            $isPrerelease = "true"
+          } elseif ($env:EVENT_NAME -eq "push" -and $env:REF_TYPE -eq "tag") {
+            if ($env:REF_NAME -ne $expectedTag) {
+              throw "Git tag '$($env:REF_NAME)' does not match manifest version '$expectedTag'."
+            }
+            $releaseTag = $expectedTag
+            $isDraft = "false"
+            $isPrerelease = "false"
+          } else {
+            throw "Unsupported release trigger: event='$($env:EVENT_NAME)' ref_type='$($env:REF_TYPE)'."
+          }
+
+          [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "version=$pkgVersion`n", $utf8NoBom)
+          [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "tag=$releaseTag`n", $utf8NoBom)
+          [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "is_draft=$isDraft`n", $utf8NoBom)
+          [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "is_prerelease=$isPrerelease`n", $utf8NoBom)
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Frontend gates (typecheck, Vitest, build)
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run typecheck
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Rust gates (cargo test & clippy)
+        working-directory: src-tauri
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Windows NSIS installer and whisper-flow-doctor CLI
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          npx --yes @tauri-apps/cli@2 build --bundles nsis
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --manifest-path src-tauri/Cargo.toml --bin whisper-flow-doctor
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage release artifacts and generate SHA256SUMS.txt
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $outDir = "release-artifacts"
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $outDir
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $installerName = "WhisperFlow_${env:RELEASE_VERSION}_x64-setup.exe"
+          $installerSrc = Join-Path "src-tauri/target/release/bundle/nsis" $installerName
+          $doctorSrc = "src-tauri/target/release/whisper-flow-doctor.exe"
+
+          if (-not (Test-Path $installerSrc)) {
+            throw "Expected NSIS installer not found at $installerSrc"
+          }
+          if (-not (Test-Path $doctorSrc)) {
+            throw "Expected doctor CLI binary not found at $doctorSrc"
+          }
+
+          Copy-Item -Path $installerSrc -Destination (Join-Path $outDir $installerName)
+          Copy-Item -Path $doctorSrc -Destination (Join-Path $outDir "whisper-flow-doctor.exe")
+
+          $checksumLines = foreach ($name in @($installerName, "whisper-flow-doctor.exe")) {
+            $hash = (Get-FileHash -Path (Join-Path $outDir $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $name"
+          }
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText(
+            (Join-Path (Resolve-Path $outDir).Path "SHA256SUMS.txt"),
+            (($checksumLines -join "`n") + "`n"),
+            $utf8NoBom
+          )
+          Get-Content (Join-Path $outDir "SHA256SUMS.txt")
+
+      - name: Run real-artifact smoke verification
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/smoke-release.ps1 `
+            -ArtifactsDir "release-artifacts" `
+            -Version $env:RELEASE_VERSION
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Validate Scoop manifest and update helper
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/update-scoop-manifest.ps1 `
+            -ManifestPath "bucket/whisper-flow.json" `
+            -Version $env:RELEASE_VERSION `
+            -CheckOnly `
+            -AllowPlaceholderHash
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Copy-Item -Path "bucket/whisper-flow.json" -Destination "release-artifacts/whisper-flow.json" -Force
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/update-scoop-manifest.ps1 `
+            -Version $env:RELEASE_VERSION `
+            -ChecksumsPath "release-artifacts/SHA256SUMS.txt" `
+            -ManifestPath "release-artifacts/whisper-flow.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/update-scoop-manifest.ps1 `
+            -ManifestPath "release-artifacts/whisper-flow.json" `
+            -CheckOnly `
+            -Version $env:RELEASE_VERSION `
+            -ChecksumsPath "release-artifacts/SHA256SUMS.txt"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload GitHub Release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          target_commitish: ${{ github.sha }}
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: WhisperFlow ${{ steps.version.outputs.tag }}
+          draft: ${{ steps.version.outputs.is_draft == 'true' }}
+          prerelease: ${{ steps.version.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release-artifacts/WhisperFlow_${{ steps.version.outputs.version }}_x64-setup.exe
+            release-artifacts/whisper-flow-doctor.exe
+            release-artifacts/SHA256SUMS.txt
+            release-artifacts/whisper-flow.json
+
+      - name: Upload release checksums artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: release-artifacts/SHA256SUMS.txt
+          retention-days: 1
+          if-no-files-found: error
+
+  sync-scoop-bucket:
+    name: Sync Scoop bucket manifest
+    needs: release-windows
+    if: ${{ needs.release-windows.outputs.is_draft == 'false' }}
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Download release checksums
+        uses: actions/download-artifact@v4
+        with:
+          name: release-checksums
+          path: release-checksums
+
+      - name: Update and verify Scoop manifest
+        env:
+          RELEASE_VERSION: ${{ needs.release-windows.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/update-scoop-manifest.ps1 `
+            -Version $env:RELEASE_VERSION `
+            -ChecksumsPath "release-checksums/SHA256SUMS.txt" `
+            -ManifestPath "bucket/whisper-flow.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/update-scoop-manifest.ps1 `
+            -ManifestPath "bucket/whisper-flow.json" `
+            -Version $env:RELEASE_VERSION `
+            -ChecksumsPath "release-checksums/SHA256SUMS.txt" `
+            -CheckOnly
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Commit Scoop manifest if changed
+        env:
+          RELEASE_VERSION: ${{ needs.release-windows.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          # git diff --quiet exits 1 when the manifest changed; capture that without failing the step.
+          $PSNativeCommandUseErrorActionPreference = $false
+          git diff --quiet -- bucket/whisper-flow.json
+          $diffExit = $LASTEXITCODE
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($diffExit -gt 1) { exit $diffExit }
+
+          if ($diffExit -ne 0) {
+            git config user.name "github-actions[bot]"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            git add bucket/whisper-flow.json
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            git commit -m "chore(scoop): sync bucket manifest for v$($env:RELEASE_VERSION) [skip ci]"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            git push origin HEAD:main
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

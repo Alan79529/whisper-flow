@@ -1,4 +1,5 @@
 target/
 dist/
 node_modules/
+release-artifacts/
 _cursor_*.md

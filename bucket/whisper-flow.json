@@ -1,0 +1,61 @@
+{
+  "version": "0.2.0",
+  "description": "Apple HIG Dynamic Island local GPU voice dictation companion for Windows (whisper-cs-asr v6.0)",
+  "homepage": "https://github.com/Alan79529/whisper-flow",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": [
+        "https://github.com/Alan79529/whisper-flow/releases/download/v0.2.0/WhisperFlow_0.2.0_x64-setup.exe#/setup.exe",
+        "https://github.com/Alan79529/whisper-flow/releases/download/v0.2.0/whisper-flow-doctor.exe"
+      ],
+      "hash": [
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0000000000000000000000000000000000000000000000000000000000000000"
+      ]
+    }
+  },
+  "installer": {
+    "script": [
+      "$setup = Join-Path $dir 'setup.exe'",
+      "$proc = Start-Process -FilePath $setup -ArgumentList '/S', \"/D=$dir\" -Wait -PassThru",
+      "if ($proc.ExitCode -ne 0) { throw \"WhisperFlow installer exited with code $($proc.ExitCode)\" }",
+      "Remove-Item -Force -ErrorAction SilentlyContinue $setup"
+    ]
+  },
+  "uninstaller": {
+    "script": [
+      "$uninst = Join-Path $dir 'uninstall.exe'",
+      "if (Test-Path $uninst) {",
+      "  $uProc = Start-Process -FilePath $uninst -ArgumentList '/S' -Wait -PassThru",
+      "  if ($uProc.ExitCode -ne 0) { throw \"WhisperFlow uninstaller exited with code $($uProc.ExitCode)\" }",
+      "}"
+    ]
+  },
+  "bin": [
+    "whisper-flow-doctor.exe"
+  ],
+  "shortcuts": [
+    [
+      "whisper-flow.exe",
+      "WhisperFlow"
+    ]
+  ],
+  "checkver": {
+    "github": "https://github.com/Alan79529/whisper-flow"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": [
+          "https://github.com/Alan79529/whisper-flow/releases/download/v$version/WhisperFlow_$version_x64-setup.exe#/setup.exe",
+          "https://github.com/Alan79529/whisper-flow/releases/download/v$version/whisper-flow-doctor.exe"
+        ]
+      }
+    },
+    "hash": {
+      "url": "$baseurl/SHA256SUMS.txt",
+      "regex": "^($sha256)\\s+\\*?$basename$"
+    }
+  }
+}

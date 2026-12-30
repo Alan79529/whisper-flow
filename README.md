@@ -118,7 +118,12 @@ WhisperFlow probes your local GPU VRAM automatically and supports **three zero-l
 
 ## Start in 30 Seconds
 
-1. **Install**: Download and run `WhisperFlow_0.2.0_x64-setup.exe` (`3.40 MiB`) from Releases (or build directly from source below).
+1. **Install**: Download and run `WhisperFlow_0.2.0_x64-setup.exe` from [GitHub Releases](https://github.com/Alan79529/whisper-flow/releases) (verified via `SHA256SUMS.txt`). After a `v*` tag release is published, `release.yml` automatically syncs real checksums into `bucket/whisper-flow.json`, so you can also install via [Scoop](https://scoop.sh):
+   ```powershell
+   scoop bucket add whisper-flow https://github.com/Alan79529/whisper-flow
+   scoop install whisper-flow/whisper-flow
+   ```
+   or build directly from source below.
 2. **Pick Your Flagship**: Click the quiet **`156×36`** Dynamic Island capsule at the top center of your screen → click **Download** on **`v6 Pro`** (recommended for 6 GB+ VRAM) or **`v5 Fast`** (4–6 GB VRAM).
 3. **Dictate Anywhere**: Focus any app (VS Code, Cursor, Chrome, Notion, WeChat), press **`Alt+Space`** (configurable to `F9`, `Ctrl+Shift+Space`, Toggle or Push-to-Talk), speak naturally, and press again — WhisperFlow transcribes locally, pastes cleanly at your cursor, and restores your clipboard.
 
@@ -179,8 +184,17 @@ cd ..
 # 4. Run desktop app in development mode
 npx --yes @tauri-apps/cli@2 dev
 
-# 5. Build Windows release binary & NSIS installer
-npx --yes @tauri-apps/cli@2 build
+# 5. Build Windows release binary, NSIS installer & standalone doctor CLI
+npx --yes @tauri-apps/cli@2 build --bundles nsis
+cargo build --release --manifest-path src-tauri/Cargo.toml --bin whisper-flow-doctor
+
+# 6. Run local diagnostics & real-artifact release smoke verification before tagging
+src-tauri\target\release\whisper-flow-doctor.exe --json --skip-sha256
+pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/smoke-release.ps1 -StageFromTarget
+
+# 7. Sync Scoop manifest hashes from the published GitHub Release SHA256SUMS.txt
+gh release download v0.2.0 -p SHA256SUMS.txt
+pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/update-scoop-manifest.ps1 -Version 0.2.0 -ChecksumsPath SHA256SUMS.txt
 ```
 
 ### Local Storage Paths
