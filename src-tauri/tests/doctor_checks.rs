@@ -87,42 +87,45 @@ fn sanitize_proxy_value_redacts_credentials_and_malformed_urls_fail_closed() {
         sanitize_proxy_value("http://alice:super-secret@127.0.0.1:7897"),
         "http://***@127.0.0.1:7897"
     );
-    assert_eq!(
-        sanitize_proxy_value("http://alice:p/ass@127.0.0.1:7897"),
-        "http://***@127.0.0.1:7897"
-    );
-    // Ambiguous `@` after `#` or `?` must fail closed without echoing any credentials/tokens.
+    // Malformed passwords with `/`, `#`, `?`, or path/query containing `@` must all fail closed.
+    assert_eq!(sanitize_proxy_value("http://alice:p/ass@127.0.0.1:7897"), "***");
     assert_eq!(
         sanitize_proxy_value("http://alice:p#ss@127.0.0.1:7897"),
-        "http://***"
+        "***"
     );
     assert_eq!(
         sanitize_proxy_value("http://alice:p?ss@127.0.0.1:7897?token=secret#frag"),
+        "***"
+    );
+    assert_eq!(
+        sanitize_proxy_value("http://127.0.0.1:7897/path@SECRET"),
+        "http://***"
+    );
+    assert_eq!(
+        sanitize_proxy_value("http://127.0.0.1:7897/path@secret.com"),
         "http://***"
     );
     assert_eq!(
         sanitize_proxy_value("http://127.0.0.1:7897/?email=a@b.com&token=SECRET"),
         "http://***"
     );
-    // Invalid scheme containing credentials before `://` must fail closed completely.
     assert_eq!(
         sanitize_proxy_value("alice:secret@http://127.0.0.1:7897"),
         "***"
     );
-    // Non-RFC hostname characters (`&`, `=`) after `@` must fail closed.
     assert_eq!(
         sanitize_proxy_value("http://user:pass@host&token=SECRET"),
         "http://***"
     );
     assert_eq!(
         sanitize_proxy_value("socks5://tok123@proxy.example.com:1080/path?token=xyz#frag"),
-        "socks5://***@proxy.example.com:1080/path"
+        "socks5://***@proxy.example.com:1080"
     );
     assert_eq!(
         sanitize_proxy_value("user:pass@10.0.0.1:3128"),
         "***@10.0.0.1:3128"
     );
-    assert_eq!(sanitize_proxy_value("http://alice:notaport/foo"), "http://***");
+    assert_eq!(sanitize_proxy_value("http://alice:notaport/foo"), "***");
     assert_eq!(
         sanitize_proxy_value("http://127.0.0.1:7897"),
         "http://127.0.0.1:7897"
@@ -131,8 +134,11 @@ fn sanitize_proxy_value_redacts_credentials_and_malformed_urls_fail_closed() {
 
     for raw in [
         "alice:secret@http://127.0.0.1:7897",
+        "http://127.0.0.1:7897/path@SECRET",
+        "http://127.0.0.1:7897/path@secret.com",
         "http://127.0.0.1:7897/?email=a@b.com&token=SECRET",
         "http://user:pass@host&token=SECRET",
+        "http://alice:p/ass@127.0.0.1:7897",
         "http://alice:p#ss@127.0.0.1:7897",
         "http://alice:p?ss@127.0.0.1:7897?token=secret",
     ] {

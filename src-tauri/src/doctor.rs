@@ -129,123 +129,77 @@ pub fn normalize_locale(locale: &str) -> &'static str {
     }
 }
 
-/// Strict fail-closed proxy URL sanitizer: validates RFC 3986 schemes, strict RFC 1123 / IPv6
-/// host:port authorities, and safe ASCII paths. Any credentials (`user:pass@`), query/fragment
-/// parameters, ambiguous `@` after `?`/`#`, or malformed structure collapses fail-closed to
-/// `{scheme}***` (or `***`) so terminal logs and copied reports can never leak secrets.
+const ALLOWED_PROXY_SCHEMES: &[&str] = &["http", "https", "socks4", "socks4a", "socks5", "socks5h"];
+
+/// Strict fail-closed proxy URL sanitizer backed by RFC 3986 `reqwest::Url::parse`.
+/// Only allows known proxy schemes (`http`, `https`, `socks4/4a`, `socks5/5h`), strips
+/// path/query/fragment completely, and emits strictly `{scheme}://[***@]{host}[:port]`.
+/// Any malformed input, unknown scheme, or `@` in path/query/fragment fails closed to `***`.
 pub fn sanitize_proxy_value(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    let (scheme, rest) = match trimmed.find("://") {
-        Some(pos) => {
-            let candidate = &trimmed[..pos];
-            if !is_valid_scheme(candidate) {
-                return "***".into();
-            }
-            (&trimmed[..pos + 3], &trimmed[pos + 3..])
-        }
-        None => ("", trimmed),
+
+    let (has_explicit_scheme, candidate) = if trimmed.contains("://") {
+        (true, trimmed.to_string())
+    } else {
+        (false, format!("http://{trimmed}"))
     };
 
-    let (before_qf, after_qf) = match rest.find(['?', '#']) {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, ""),
+    let Ok(parsed) = reqwest::Url::parse(&candidate) else {
+        return "***".into();
     };
 
-    // If `@` appears inside the query/fragment portion, fail closed rather than guessing
-    // whether `?`/`#` was part of a password or a query string containing email/tokens.
-    if after_qf.contains('@') {
-        return format!("{scheme}***");
+    let scheme = parsed.scheme();
+    if has_explicit_scheme && !ALLOWED_PROXY_SCHEMES.contains(&scheme) {
+        return "***".into();
     }
 
-    if let Some(at_pos) = before_qf.rfind('@') {
-        let after_at = &before_qf[at_pos + 1..];
-        let (authority, path) = match after_at.find('/') {
-            Some(slash) => (&after_at[..slash], &after_at[slash..]),
-            None => (after_at, ""),
+    // Fail closed if `@` appears inside path, query, or fragment (could be malformed creds or email/token).
+    if parsed.path().contains('@')
+        || parsed.query().is_some_and(|q| q.contains('@'))
+        || parsed.fragment().is_some_and(|f| f.contains('@'))
+    {
+        return if has_explicit_scheme {
+            format!("{scheme}://***")
+        } else {
+            "***".into()
         };
-        if !is_strict_host_port(authority) || !is_safe_path(path) {
-            return format!("{scheme}***");
-        }
-        return format!("{scheme}***@{authority}{path}");
     }
 
-    let (authority, path) = match before_qf.find('/') {
-        Some(slash) => (&before_qf[..slash], &before_qf[slash..]),
-        None => (before_qf, ""),
-    };
-    if !is_strict_host_port(authority) || !is_safe_path(path) {
-        return format!("{scheme}***");
-    }
-    format!("{scheme}{authority}{path}")
-}
-
-fn is_valid_scheme(scheme: &str) -> bool {
-    let mut chars = scheme.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    scheme.len() <= 16
-        && first.is_ascii_alphabetic()
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-}
-
-fn is_strict_host_port(authority: &str) -> bool {
-    if authority.is_empty() {
-        return false;
-    }
-    if let Some(rest) = authority.strip_prefix('[') {
-        let Some(end) = rest.find(']') else {
-            return false;
+    let Some(host) = parsed.host() else {
+        return if has_explicit_scheme {
+            format!("{scheme}://***")
+        } else {
+            "***".into()
         };
-        let host = &rest[..end];
-        if host.is_empty()
-            || !host
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
-        {
-            return false;
-        }
-        let after = &rest[end + 1..];
-        return after.is_empty()
-            || after
-                .strip_prefix(':')
-                .is_some_and(is_valid_port);
-    }
-    if authority.matches(':').count() > 1 {
-        return false;
-    }
-    match authority.split_once(':') {
-        Some((host, port)) => is_strict_hostname(host) && is_valid_port(port),
-        None => is_strict_hostname(authority),
-    }
-}
+    };
 
-fn is_strict_hostname(host: &str) -> bool {
-    !host.is_empty()
-        && !host.starts_with('.')
-        && !host.ends_with('.')
-        && !host.starts_with('-')
-        && !host.ends_with('-')
-        && host
+    let host_str = host.to_string();
+    let host_ok = !host_str.is_empty()
+        && host_str
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
-}
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'));
+    if !host_ok {
+        return if has_explicit_scheme {
+            format!("{scheme}://***")
+        } else {
+            "***".into()
+        };
+    }
 
-fn is_valid_port(port: &str) -> bool {
-    !port.is_empty()
-        && port.chars().all(|c| c.is_ascii_digit())
-        && port.parse::<u16>().is_ok_and(|p| p > 0)
-}
-
-fn is_safe_path(path: &str) -> bool {
-    path.is_empty()
-        || (path.starts_with('/')
-            && path
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-')))
+    let has_creds = !parsed.username().is_empty() || parsed.password().is_some();
+    let creds_prefix = if has_creds { "***@" } else { "" };
+    let port_suffix = parsed
+        .port()
+        .map(|port| format!(":{port}"))
+        .unwrap_or_default();
+    if has_explicit_scheme {
+        format!("{scheme}://{creds_prefix}{host_str}{port_suffix}")
+    } else {
+        format!("{creds_prefix}{host_str}{port_suffix}")
+    }
 }
 
 pub fn format_report_text(report: &DoctorReport) -> String {

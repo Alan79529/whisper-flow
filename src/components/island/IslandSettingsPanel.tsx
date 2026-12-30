@@ -508,7 +508,8 @@ export function IslandSettingsPanel({
             {doctorReport ? (
               <button
                 type="button"
-                className="inline-flex items-center gap-1 rounded-lg bg-white/10 px-2.5 py-1 text-[11px] font-medium text-white/85 hover:bg-white/16"
+                disabled={doctorRunning}
+                className="inline-flex items-center gap-1 rounded-lg bg-white/10 px-2.5 py-1 text-[11px] font-medium text-white/85 hover:bg-white/16 disabled:opacity-55"
                 onClick={async () => {
                   try {
                     await copyToClipboard(formatDoctorClipboardReport(doctorReport));
