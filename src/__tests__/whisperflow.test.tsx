@@ -1047,5 +1047,17 @@ describe("WhisperFlow Apple HIG Dynamic Island", () => {
       );
     });
     expect(screen.getByRole("button", { name: "已复制报告 ✓" })).toBeInTheDocument();
+
+    // Verify diagnostics failure shows localized fallback (never raw error) and clears stale results.
+    invokeMock.mockImplementation(async (cmd: string, args?: object) => {
+      if (cmd === "run_doctor") {
+        throw new Error("raw internal panic stack trace");
+      }
+      return baseImpl?.(cmd, args as never);
+    });
+    await user.click(screen.getByRole("button", { name: "一键自检" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("本地自检执行失败");
+    expect(screen.getByRole("alert")).not.toHaveTextContent("raw internal panic");
+    expect(screen.queryByTestId("doctor-results-list")).not.toBeInTheDocument();
   });
 });

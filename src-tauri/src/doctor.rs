@@ -129,48 +129,71 @@ pub fn normalize_locale(locale: &str) -> &'static str {
     }
 }
 
-/// Fail-closed proxy URL sanitizer: strips `user:pass@` / `token@` credentials (even when
-/// passwords contain `/`, `#`, or `?`), strips query/fragment strings, and redacts malformed
-/// host/port authorities so terminal logs and copied diagnostic reports never leak secrets.
+/// Strict fail-closed proxy URL sanitizer: validates RFC 3986 schemes, strict RFC 1123 / IPv6
+/// host:port authorities, and safe ASCII paths. Any credentials (`user:pass@`), query/fragment
+/// parameters, ambiguous `@` after `?`/`#`, or malformed structure collapses fail-closed to
+/// `{scheme}***` (or `***`) so terminal logs and copied reports can never leak secrets.
 pub fn sanitize_proxy_value(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
     }
     let (scheme, rest) = match trimmed.find("://") {
-        Some(pos) => (&trimmed[..pos + 3], &trimmed[pos + 3..]),
+        Some(pos) => {
+            let candidate = &trimmed[..pos];
+            if !is_valid_scheme(candidate) {
+                return "***".into();
+            }
+            (&trimmed[..pos + 3], &trimmed[pos + 3..])
+        }
         None => ("", trimmed),
     };
 
-    // Scan for the LAST `@` before stripping `/`, `?`, or `#` so passwords containing those
-    // characters can never bypass redaction.
-    if let Some(at_pos) = rest.rfind('@') {
-        let after_at = &rest[at_pos + 1..];
-        let host_and_path = after_at
-            .split(['?', '#'])
-            .next()
-            .unwrap_or("")
-            .trim();
-        let host_part = host_and_path.split('/').next().unwrap_or("");
-        if host_part.is_empty() || !is_safe_host_port(host_part) {
-            return format!("{scheme}***");
-        }
-        return format!("{scheme}***@{host_and_path}");
+    let (before_qf, after_qf) = match rest.find(['?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+
+    // If `@` appears inside the query/fragment portion, fail closed rather than guessing
+    // whether `?`/`#` was part of a password or a query string containing email/tokens.
+    if after_qf.contains('@') {
+        return format!("{scheme}***");
     }
 
-    let without_query = rest.split(['?', '#']).next().unwrap_or("").trim();
-    let (authority, path) = match without_query.find('/') {
-        Some(slash) => (&without_query[..slash], &without_query[slash..]),
-        None => (without_query, ""),
+    if let Some(at_pos) = before_qf.rfind('@') {
+        let after_at = &before_qf[at_pos + 1..];
+        let (authority, path) = match after_at.find('/') {
+            Some(slash) => (&after_at[..slash], &after_at[slash..]),
+            None => (after_at, ""),
+        };
+        if !is_strict_host_port(authority) || !is_safe_path(path) {
+            return format!("{scheme}***");
+        }
+        return format!("{scheme}***@{authority}{path}");
+    }
+
+    let (authority, path) = match before_qf.find('/') {
+        Some(slash) => (&before_qf[..slash], &before_qf[slash..]),
+        None => (before_qf, ""),
     };
-    if authority.is_empty() || !is_safe_host_port(authority) {
+    if !is_strict_host_port(authority) || !is_safe_path(path) {
         return format!("{scheme}***");
     }
     format!("{scheme}{authority}{path}")
 }
 
-fn is_safe_host_port(authority: &str) -> bool {
-    if authority.chars().any(char::is_whitespace) {
+fn is_valid_scheme(scheme: &str) -> bool {
+    let mut chars = scheme.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    scheme.len() <= 16
+        && first.is_ascii_alphabetic()
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+fn is_strict_host_port(authority: &str) -> bool {
+    if authority.is_empty() {
         return false;
     }
     if let Some(rest) = authority.strip_prefix('[') {
@@ -178,19 +201,51 @@ fn is_safe_host_port(authority: &str) -> bool {
             return false;
         };
         let host = &rest[..end];
-        if host.is_empty() {
+        if host.is_empty()
+            || !host
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+        {
             return false;
         }
         let after = &rest[end + 1..];
         return after.is_empty()
             || after
                 .strip_prefix(':')
-                .is_some_and(|port| !port.is_empty() && port.parse::<u16>().is_ok());
+                .is_some_and(is_valid_port);
+    }
+    if authority.matches(':').count() > 1 {
+        return false;
     }
     match authority.split_once(':') {
-        Some((host, port)) => !host.is_empty() && !port.is_empty() && port.parse::<u16>().is_ok(),
-        None => !authority.is_empty(),
+        Some((host, port)) => is_strict_hostname(host) && is_valid_port(port),
+        None => is_strict_hostname(authority),
     }
+}
+
+fn is_strict_hostname(host: &str) -> bool {
+    !host.is_empty()
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.starts_with('-')
+        && !host.ends_with('-')
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+}
+
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.chars().all(|c| c.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+fn is_safe_path(path: &str) -> bool {
+    path.is_empty()
+        || (path.starts_with('/')
+            && path
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-')))
 }
 
 pub fn format_report_text(report: &DoctorReport) -> String {
@@ -981,12 +1036,14 @@ fn check_storage(paths: &Paths, locale: &str) -> DoctorCheck {
         };
     }
 
-    let probe_file = paths
-        .root
-        .join(format!(".doctor-probe-{}", uuid::Uuid::new_v4()));
-    let write_ok = fs::write(&probe_file, b"ok").is_ok();
-    let _ = fs::remove_file(&probe_file);
-    if !write_ok {
+    let probe_name = format!(".doctor-probe-{}", uuid::Uuid::new_v4());
+    let root_probe = paths.root.join(&probe_name);
+    let cache_probe = paths.audio_cache_dir().join(&probe_name);
+    let root_write_ok = fs::write(&root_probe, b"ok").is_ok();
+    let _ = fs::remove_file(&root_probe);
+    let cache_write_ok = fs::write(&cache_probe, b"ok").is_ok();
+    let _ = fs::remove_file(&cache_probe);
+    if !root_write_ok || !cache_write_ok {
         return DoctorCheck {
             id: "storage_health".into(),
             status: DoctorStatus::Fail,

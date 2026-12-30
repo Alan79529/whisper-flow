@@ -91,13 +91,28 @@ fn sanitize_proxy_value_redacts_credentials_and_malformed_urls_fail_closed() {
         sanitize_proxy_value("http://alice:p/ass@127.0.0.1:7897"),
         "http://***@127.0.0.1:7897"
     );
+    // Ambiguous `@` after `#` or `?` must fail closed without echoing any credentials/tokens.
     assert_eq!(
         sanitize_proxy_value("http://alice:p#ss@127.0.0.1:7897"),
-        "http://***@127.0.0.1:7897"
+        "http://***"
     );
     assert_eq!(
         sanitize_proxy_value("http://alice:p?ss@127.0.0.1:7897?token=secret#frag"),
-        "http://***@127.0.0.1:7897"
+        "http://***"
+    );
+    assert_eq!(
+        sanitize_proxy_value("http://127.0.0.1:7897/?email=a@b.com&token=SECRET"),
+        "http://***"
+    );
+    // Invalid scheme containing credentials before `://` must fail closed completely.
+    assert_eq!(
+        sanitize_proxy_value("alice:secret@http://127.0.0.1:7897"),
+        "***"
+    );
+    // Non-RFC hostname characters (`&`, `=`) after `@` must fail closed.
+    assert_eq!(
+        sanitize_proxy_value("http://user:pass@host&token=SECRET"),
+        "http://***"
     );
     assert_eq!(
         sanitize_proxy_value("socks5://tok123@proxy.example.com:1080/path?token=xyz#frag"),
@@ -113,6 +128,20 @@ fn sanitize_proxy_value_redacts_credentials_and_malformed_urls_fail_closed() {
         "http://127.0.0.1:7897"
     );
     assert_eq!(sanitize_proxy_value("http://[::1]:7897"), "http://[::1]:7897");
+
+    for raw in [
+        "alice:secret@http://127.0.0.1:7897",
+        "http://127.0.0.1:7897/?email=a@b.com&token=SECRET",
+        "http://user:pass@host&token=SECRET",
+        "http://alice:p#ss@127.0.0.1:7897",
+        "http://alice:p?ss@127.0.0.1:7897?token=secret",
+    ] {
+        let sanitized = sanitize_proxy_value(raw);
+        assert!(!sanitized.contains("secret"), "leaked secret for {raw}: {sanitized}");
+        assert!(!sanitized.contains("SECRET"), "leaked SECRET for {raw}: {sanitized}");
+        assert!(!sanitized.contains("alice"), "leaked alice for {raw}: {sanitized}");
+        assert!(!sanitized.contains("pass"), "leaked pass for {raw}: {sanitized}");
+    }
 }
 
 #[tokio::test]
