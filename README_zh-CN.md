@@ -115,7 +115,7 @@ WhisperFlow 将原生桌面交互与本地 GPU 推理清晰解耦为四层（`#!
 
 ## 30 秒极速上手
 
-1. **安装**：从 [GitHub Releases](https://github.com/Alan79529/whisper-flow/releases) 下载 `WhisperFlow_0.2.0_x64-setup.exe`（附带 `SHA256SUMS.txt` 校验），或在版本发布后通过 [Scoop](https://scoop.sh) 安装：
+1. **安装**：从 [GitHub Releases](https://github.com/Alan79529/whisper-flow/releases) 下载 `WhisperFlow_0.2.0_x64-setup.exe`（附带 `SHA256SUMS.txt` 校验），或在正式发布并同步 `bucket/whisper-flow.json` 校验值后（每次 Release 亦附带已填充真实哈希的 `whisper-flow.json`）通过 [Scoop](https://scoop.sh) 安装：
    ```powershell
    scoop bucket add whisper-flow https://github.com/Alan79529/whisper-flow
    scoop install whisper-flow/whisper-flow

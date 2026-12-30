@@ -12,7 +12,8 @@ param(
     [string]$ArtifactsDir = "release-artifacts",
     [string]$Version = "",
     [switch]$StageFromTarget,
-    [switch]$KeepTemp
+    [switch]$KeepTemp,
+    [switch]$AllowOverwriteExistingInstall
 )
 
 Set-StrictMode -Version Latest
@@ -32,9 +33,11 @@ function Assert-VersionParity {
     $tauriPath = Join-Path $RepoRoot "src-tauri\tauri.conf.json"
     $cargoPath = Join-Path $RepoRoot "src-tauri\Cargo.toml"
     $typesPath = Join-Path $RepoRoot "src\types.ts"
+    $scoopPath = Join-Path $RepoRoot "bucket\whisper-flow.json"
 
     $pkgVersion = (Get-Content -Raw $pkgPath | ConvertFrom-Json).version.Trim()
     $tauriVersion = (Get-Content -Raw $tauriPath | ConvertFrom-Json).version.Trim()
+    $scoopVersion = (Get-Content -Raw $scoopPath | ConvertFrom-Json).version.Trim()
 
     $cargoRaw = Get-Content -Raw $cargoPath
     $pkgSection = [regex]::Match($cargoRaw, '(?ms)^\[package\]\s*(.*?)(?=^\[|\z)')
@@ -54,13 +57,103 @@ function Assert-VersionParity {
     }
     $typesVersion = $typesMatch.Groups[1].Value.Trim()
 
-    if (($pkgVersion -ne $cargoVersion) -or ($pkgVersion -ne $tauriVersion) -or ($pkgVersion -ne $typesVersion)) {
-        throw "Version mismatch: package.json=$pkgVersion, Cargo.toml=$cargoVersion, tauri.conf.json=$tauriVersion, src/types.ts=$typesVersion"
+    if (($pkgVersion -ne $cargoVersion) -or ($pkgVersion -ne $tauriVersion) -or ($pkgVersion -ne $typesVersion) -or ($pkgVersion -ne $scoopVersion)) {
+        throw "Version mismatch: package.json=$pkgVersion, Cargo.toml=$cargoVersion, tauri.conf.json=$tauriVersion, src/types.ts=$typesVersion, bucket/whisper-flow.json=$scoopVersion"
     }
     if (-not [string]::IsNullOrWhiteSpace($RequestedVersion) -and $RequestedVersion.Trim() -ne $pkgVersion) {
         throw "Requested -Version '$RequestedVersion' does not match repo manifest version '$pkgVersion'."
     }
     return $pkgVersion
+}
+
+function Get-RegistryPropertyValue {
+    param(
+        $Properties,
+        [string]$Name
+    )
+    if ($null -eq $Properties) {
+        return $null
+    }
+    $prop = $Properties.PSObject.Properties[$Name]
+    if ($null -eq $prop) {
+        return $null
+    }
+    return $prop.Value
+}
+
+function Test-PathIsUnderTemp {
+    param([string]$Path)
+
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        return $false
+    }
+    try {
+        $tempRoot = [System.IO.Path]::GetFullPath($env:TEMP).TrimEnd('\', '/') + '\'
+        $full = [System.IO.Path]::GetFullPath($Path.Trim().Trim('"')).TrimEnd('\', '/') + '\'
+        return $full.StartsWith($tempRoot, [System.StringComparison]::OrdinalIgnoreCase)
+    } catch {
+        return $false
+    }
+}
+
+function Get-InstallLocationFromUninstallEntry {
+    param($Entry)
+
+    $installLocation = [string](Get-RegistryPropertyValue -Properties $Entry -Name "InstallLocation")
+    if (-not [string]::IsNullOrWhiteSpace($installLocation)) {
+        return $installLocation.Trim().Trim('"')
+    }
+    $uninstallString = [string](Get-RegistryPropertyValue -Properties $Entry -Name "UninstallString")
+    if ([string]::IsNullOrWhiteSpace($uninstallString)) {
+        return ""
+    }
+    $trimmed = $uninstallString.Trim()
+    if ($trimmed.StartsWith('"')) {
+        $endQuote = $trimmed.IndexOf('"', 1)
+        if ($endQuote -gt 1) {
+            return (Split-Path -Parent $trimmed.Substring(1, $endQuote - 1))
+        }
+    }
+    $exeMatch = [regex]::Match($trimmed, '^(.*?uninstall\.exe)', 'IgnoreCase')
+    if ($exeMatch.Success) {
+        return (Split-Path -Parent $exeMatch.Groups[1].Value.Trim().Trim('"'))
+    }
+    return ""
+}
+
+function Assert-SmokePreflight {
+    param([switch]$AllowOverwriteExistingInstall)
+
+    $running = @(Get-Process -Name "whisper-flow" -ErrorAction SilentlyContinue)
+    if ($running.Count -gt 0) {
+        $pids = ($running | ForEach-Object { $_.Id }) -join ", "
+        throw "WhisperFlow is already running (PID $pids). Close the running instance first so the single-instance plugin does not cause a false startup failure."
+    }
+
+    $uninstallRoot = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall"
+    $entries = @()
+    $directKey = Join-Path $uninstallRoot "WhisperFlow"
+    if (Test-Path -LiteralPath $directKey) {
+        $entries += Get-ItemProperty -LiteralPath $directKey
+    }
+    if (Test-Path -LiteralPath $uninstallRoot) {
+        foreach ($key in @(Get-ChildItem -LiteralPath $uninstallRoot -ErrorAction SilentlyContinue)) {
+            $props = Get-ItemProperty -LiteralPath $key.PSPath -ErrorAction SilentlyContinue
+            $displayName = [string](Get-RegistryPropertyValue -Properties $props -Name "DisplayName")
+            if ($displayName -eq "WhisperFlow") {
+                $entries += $props
+            }
+        }
+    }
+
+    foreach ($entry in $entries) {
+        $location = Get-InstallLocationFromUninstallEntry -Entry $entry
+        $isTempInstall = Test-PathIsUnderTemp -Path $location
+        if (-not $isTempInstall -and -not $AllowOverwriteExistingInstall) {
+            $shown = if ([string]::IsNullOrWhiteSpace($location)) { "(unknown location)" } else { $location }
+            throw "An existing WhisperFlow installation was found at $shown. Refusing to clobber the real installation and shortcuts. Uninstall it first, or re-run with -AllowOverwriteExistingInstall if you intentionally want to overwrite it."
+        }
+    }
 }
 
 function Read-ChecksumsMap {
@@ -98,12 +191,20 @@ function Invoke-DoctorCheck {
     $prevHttpsProxy = $env:HTTPS_PROXY
     $prevAllProxy = $env:ALL_PROXY
     $prevNoProxy = $env:NO_PROXY
+    $prevHttpProxyLower = $env:http_proxy
+    $prevHttpsProxyLower = $env:https_proxy
+    $prevAllProxyLower = $env:all_proxy
+    $prevNoProxyLower = $env:no_proxy
     try {
         $env:LOCALAPPDATA = $IsolatedLocalAppData
         $env:HTTP_PROXY = ""
         $env:HTTPS_PROXY = ""
         $env:ALL_PROXY = ""
         $env:NO_PROXY = "127.0.0.1,localhost"
+        $env:http_proxy = ""
+        $env:https_proxy = ""
+        $env:all_proxy = ""
+        $env:no_proxy = "127.0.0.1,localhost"
 
         $stdoutLines = & $DoctorExe --json --skip-sha256 --locale en
         $exitCode = $LASTEXITCODE
@@ -113,6 +214,10 @@ function Invoke-DoctorCheck {
         $env:HTTPS_PROXY = $prevHttpsProxy
         $env:ALL_PROXY = $prevAllProxy
         $env:NO_PROXY = $prevNoProxy
+        $env:http_proxy = $prevHttpProxyLower
+        $env:https_proxy = $prevHttpsProxyLower
+        $env:all_proxy = $prevAllProxyLower
+        $env:no_proxy = $prevNoProxyLower
     }
 
     if ($exitCode -notin @(0, 1)) {
@@ -158,14 +263,18 @@ function Invoke-DoctorCheck {
         throw "$Label exit code ($exitCode) does not match fail_count ($($report.fail_count))"
     }
 
+    foreach ($check in @($report.checks)) {
+        if ($check.id -eq "microphone") {
+            continue
+        }
+        if ($check.status -eq "fail") {
+            throw "$Label check '$($check.id)' must not fail (got '$($check.status)': $($check.summary))"
+        }
+    }
+
     $storageCheck = $report.checks | Where-Object { $_.id -eq "storage_health" } | Select-Object -First 1
     if (-not $storageCheck -or $storageCheck.status -ne "pass") {
         throw "$Label storage_health check must pass in isolated temp directory (got '$($storageCheck.status)')"
-    }
-
-    $proxyCheck = $report.checks | Where-Object { $_.id -eq "proxy_port" } | Select-Object -First 1
-    if (-not $proxyCheck -or $proxyCheck.status -eq "fail") {
-        throw "$Label proxy_port check failed unexpectedly: $($proxyCheck.summary)"
     }
 
     Write-Host "[smoke] $Label JSON valid (overall=$($report.overall), pass=$($report.pass_count), warn=$($report.warn_count), fail=$($report.fail_count), exit=$exitCode)"
@@ -174,6 +283,7 @@ function Invoke-DoctorCheck {
 $repoRoot = Resolve-RepoRoot
 $resolvedVersion = Assert-VersionParity -RepoRoot $repoRoot -RequestedVersion $Version
 Write-Host "[smoke] Version parity verified: v$resolvedVersion"
+Assert-SmokePreflight -AllowOverwriteExistingInstall:$AllowOverwriteExistingInstall
 
 $artifactsFull = if ([System.IO.Path]::IsPathRooted($ArtifactsDir)) {
     $ArtifactsDir
@@ -236,13 +346,18 @@ $tempData = Join-Path $env:TEMP "wf-smoke-data-$runId"
 New-Item -ItemType Directory -Force -Path $tempInstall | Out-Null
 New-Item -ItemType Directory -Force -Path $tempData | Out-Null
 
+$hadError = $true
 try {
     # 1. Verify standalone whisper-flow-doctor.exe release asset
     Invoke-DoctorCheck -DoctorExe $doctorPath -ExpectedVersion $resolvedVersion -IsolatedLocalAppData $tempData -Label "standalone whisper-flow-doctor.exe"
 
     # 2. Silent install NSIS package into isolated directory
     Write-Host "[smoke] Silently installing $installerName into $tempInstall ..."
-    $installProc = Start-Process -FilePath $installerPath -ArgumentList @("/S", "/D=$tempInstall") -Wait -PassThru
+    $installProc = Start-Process -FilePath $installerPath -ArgumentList @("/S", "/D=$tempInstall") -PassThru
+    if (-not $installProc.WaitForExit(120000)) {
+        try { $installProc.Kill() } catch { }
+        throw "Silent NSIS installer timed out after 120 seconds"
+    }
     if ($installProc.ExitCode -ne 0) {
         throw "Silent NSIS installer failed with exit code $($installProc.ExitCode)"
     }
@@ -287,6 +402,10 @@ try {
     $psi.EnvironmentVariables["HTTPS_PROXY"] = ""
     $psi.EnvironmentVariables["ALL_PROXY"] = ""
     $psi.EnvironmentVariables["NO_PROXY"] = "127.0.0.1,localhost"
+    $psi.EnvironmentVariables["http_proxy"] = ""
+    $psi.EnvironmentVariables["https_proxy"] = ""
+    $psi.EnvironmentVariables["all_proxy"] = ""
+    $psi.EnvironmentVariables["no_proxy"] = "127.0.0.1,localhost"
 
     $appProc = [System.Diagnostics.Process]::Start($psi)
     if (-not $appProc) {
@@ -307,31 +426,51 @@ try {
     }
 
     Start-Sleep -Milliseconds 600
-    $normalizedInstall = $tempInstall.TrimEnd('\').ToLowerInvariant()
+    $normalizedPrefix = $tempInstall.TrimEnd('\').ToLowerInvariant() + '\'
     $orphans = @(Get-CimInstance Win32_Process | Where-Object {
-        $_.ExecutablePath -and $_.ExecutablePath.ToLowerInvariant().StartsWith($normalizedInstall)
+        $_.ExecutablePath -and $_.ExecutablePath.ToLowerInvariant().StartsWith($normalizedPrefix)
     })
     if ($orphans.Count -gt 0) {
         $orphanDesc = ($orphans | ForEach-Object { "$($_.Name) (PID=$($_.ProcessId))" }) -join ", "
         throw "Orphan process(es) still running from temp install directory: $orphanDesc"
     }
     Write-Host "[smoke] Zero orphan processes verified"
+    $hadError = $false
 } finally {
     if (-not $KeepTemp) {
+        $cleanupError = $null
         $uninst = Join-Path $tempInstall "uninstall.exe"
         if (Test-Path -LiteralPath $uninst) {
-            $uProc = Start-Process -FilePath $uninst -ArgumentList @("/S") -Wait -PassThru
-            if ($uProc.ExitCode -ne 0) {
-                Write-Warning "Silent uninstaller returned exit code $($uProc.ExitCode)"
+            $uPsi = New-Object System.Diagnostics.ProcessStartInfo
+            $uPsi.FileName = $uninst
+            $uPsi.Arguments = "/S /DELETEAPPDATA"
+            $uPsi.WorkingDirectory = $tempInstall
+            $uPsi.UseShellExecute = $false
+            $uPsi.EnvironmentVariables["LOCALAPPDATA"] = $tempData
+            $uProc = [System.Diagnostics.Process]::Start($uPsi)
+            if (-not $uProc) {
+                $cleanupError = "Failed to start silent uninstaller at $uninst"
+            } elseif (-not $uProc.WaitForExit(60000)) {
+                try { $uProc.Kill() } catch { }
+                $cleanupError = "Silent uninstaller timed out after 60 seconds"
+            } elseif ($uProc.ExitCode -ne 0) {
+                $cleanupError = "Silent uninstaller returned exit code $($uProc.ExitCode)"
             }
             Start-Sleep -Seconds 1
         }
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tempInstall
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tempData
         if (Test-Path -LiteralPath $tempInstall) {
-            throw "Cleanup failed: temp install directory still exists at $tempInstall"
+            $cleanupError = "Cleanup failed: temp install directory still exists at $tempInstall"
         }
-        Write-Host "[smoke] Temp installation and isolated data cleaned up"
+        if ($cleanupError) {
+            if (-not $hadError) {
+                throw $cleanupError
+            }
+            Write-Warning $cleanupError
+        } else {
+            Write-Host "[smoke] Temp installation and isolated data cleaned up"
+        }
     }
 }
 

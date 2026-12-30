@@ -11,7 +11,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   release-windows:
@@ -23,14 +23,22 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Verify version parity across manifests and tag
         id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_ID: ${{ github.run_id }}
         run: |
           $ErrorActionPreference = "Stop"
 
           $pkgVersion = (Get-Content -Raw "package.json" | ConvertFrom-Json).version.Trim()
           $tauriVersion = (Get-Content -Raw "src-tauri/tauri.conf.json" | ConvertFrom-Json).version.Trim()
+          $scoopVersion = (Get-Content -Raw "bucket/whisper-flow.json" | ConvertFrom-Json).version.Trim()
 
           $cargoRaw = Get-Content -Raw "src-tauri/Cargo.toml"
           $pkgSection = [regex]::Match($cargoRaw, '(?ms)^\[package\]\s*(.*?)(?=^\[|\z)')
@@ -50,22 +58,37 @@ jobs:
           }
           $typesVersion = $typesMatch.Groups[1].Value.Trim()
 
-          Write-Host "package.json:           $pkgVersion"
-          Write-Host "src-tauri/Cargo.toml:   $cargoVersion"
-          Write-Host "src-tauri/tauri.conf:   $tauriVersion"
-          Write-Host "src/types.ts:           $typesVersion"
+          Write-Host "package.json:              $pkgVersion"
+          Write-Host "src-tauri/Cargo.toml:      $cargoVersion"
+          Write-Host "src-tauri/tauri.conf:      $tauriVersion"
+          Write-Host "src/types.ts:              $typesVersion"
+          Write-Host "bucket/whisper-flow.json:  $scoopVersion"
 
-          if (($pkgVersion -ne $cargoVersion) -or ($pkgVersion -ne $tauriVersion) -or ($pkgVersion -ne $typesVersion)) {
-            throw "Version mismatch across package.json ($pkgVersion), Cargo.toml ($cargoVersion), tauri.conf.json ($tauriVersion), and src/types.ts ($typesVersion)."
+          if (($pkgVersion -ne $cargoVersion) -or ($pkgVersion -ne $tauriVersion) -or ($pkgVersion -ne $typesVersion) -or ($pkgVersion -ne $scoopVersion)) {
+            throw "Version mismatch across package.json ($pkgVersion), Cargo.toml ($cargoVersion), tauri.conf.json ($tauriVersion), src/types.ts ($typesVersion), and bucket/whisper-flow.json ($scoopVersion)."
           }
 
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
           $expectedTag = "v$pkgVersion"
-          if ("${{ github.ref_type }}" -eq "tag" -and "${{ github.ref_name }}" -ne $expectedTag) {
-            throw "Git tag '${{ github.ref_name }}' does not match manifest version '$expectedTag'."
+          if ($env:REF_TYPE -eq "tag") {
+            if ($env:REF_NAME -ne $expectedTag) {
+              throw "Git tag '$($env:REF_NAME)' does not match manifest version '$expectedTag'."
+            }
+            $releaseTag = $expectedTag
+            $isDraft = "false"
+            $isPrerelease = "false"
+          } elseif ($env:EVENT_NAME -eq "workflow_dispatch") {
+            $releaseTag = "v$pkgVersion-draft-$($env:RUN_ID)"
+            $isDraft = "true"
+            $isPrerelease = "true"
+          } else {
+            throw "Unsupported release trigger: event='$($env:EVENT_NAME)' ref_type='$($env:REF_TYPE)'."
           }
 
-          "version=$pkgVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "tag=$expectedTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "version=$pkgVersion`n", $utf8NoBom)
+          [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "tag=$releaseTag`n", $utf8NoBom)
+          [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "is_draft=$isDraft`n", $utf8NoBom)
+          [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "is_prerelease=$isPrerelease`n", $utf8NoBom)
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -151,32 +174,33 @@ jobs:
           $ErrorActionPreference = "Stop"
           pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/update-scoop-manifest.ps1 `
             -ManifestPath "bucket/whisper-flow.json" `
-            -CheckOnly
+            -Version $env:RELEASE_VERSION `
+            -CheckOnly `
+            -AllowPlaceholderHash
 
-          $tempManifest = Join-Path $env:TEMP "whisper-flow-scoop-check.json"
-          Copy-Item -Path "bucket/whisper-flow.json" -Destination $tempManifest -Force
-          try {
-            pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/update-scoop-manifest.ps1 `
-              -Version $env:RELEASE_VERSION `
-              -ChecksumsPath "release-artifacts/SHA256SUMS.txt" `
-              -ManifestPath $tempManifest
-            pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/update-scoop-manifest.ps1 `
-              -ManifestPath $tempManifest `
-              -CheckOnly
-          } finally {
-            Remove-Item -Force -ErrorAction SilentlyContinue $tempManifest
-          }
+          Copy-Item -Path "bucket/whisper-flow.json" -Destination "release-artifacts/whisper-flow.json" -Force
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/update-scoop-manifest.ps1 `
+            -Version $env:RELEASE_VERSION `
+            -ChecksumsPath "release-artifacts/SHA256SUMS.txt" `
+            -ManifestPath "release-artifacts/whisper-flow.json"
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/update-scoop-manifest.ps1 `
+            -ManifestPath "release-artifacts/whisper-flow.json" `
+            -CheckOnly `
+            -Version $env:RELEASE_VERSION `
+            -ChecksumsPath "release-artifacts/SHA256SUMS.txt"
 
       - name: Upload GitHub Release assets
         uses: softprops/action-gh-release@v2
         with:
+          target_commitish: ${{ github.sha }}
           tag_name: ${{ steps.version.outputs.tag }}
           name: WhisperFlow ${{ steps.version.outputs.tag }}
-          draft: ${{ github.event_name == 'workflow_dispatch' }}
-          prerelease: false
+          draft: ${{ steps.version.outputs.is_draft == 'true' }}
+          prerelease: ${{ steps.version.outputs.is_prerelease == 'true' }}
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
             release-artifacts/WhisperFlow_${{ steps.version.outputs.version }}_x64-setup.exe
             release-artifacts/whisper-flow-doctor.exe
             release-artifacts/SHA256SUMS.txt
+            release-artifacts/whisper-flow.json

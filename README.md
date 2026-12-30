@@ -118,7 +118,7 @@ WhisperFlow probes your local GPU VRAM automatically and supports **three zero-l
 
 ## Start in 30 Seconds
 
-1. **Install**: Download and run `WhisperFlow_0.2.0_x64-setup.exe` from [GitHub Releases](https://github.com/Alan79529/whisper-flow/releases) (verified via `SHA256SUMS.txt`), install via [Scoop](https://scoop.sh) once a release is published:
+1. **Install**: Download and run `WhisperFlow_0.2.0_x64-setup.exe` from [GitHub Releases](https://github.com/Alan79529/whisper-flow/releases) (verified via `SHA256SUMS.txt`), install via [Scoop](https://scoop.sh) after a release publishes real checksums into `bucket/whisper-flow.json` (each GitHub Release also attaches a ready-to-sync `whisper-flow.json` manifest):
    ```powershell
    scoop bucket add whisper-flow https://github.com/Alan79529/whisper-flow
    scoop install whisper-flow/whisper-flow
