@@ -6,13 +6,14 @@ pub mod context;
 pub mod engine;
 mod models;
 mod paste;
+pub mod state_machine;
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
@@ -22,6 +23,11 @@ use tauri::{
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 use crate::config::{AppSettings, HistoryItem, Paths};
+use crate::state_machine::{
+    AppStateMachine, AsrMode, DictationPhase, Effect, EngineOwnership, EngineToggleAction,
+    EnrollmentBusyReason, Event, IslandMode, StateSnapshot, SwitchAction, SwitchProbe, TriggerMode,
+    WakeDecision, WakeStepInput,
+};
 
 const ENGINE_EVENT: &str = "whisperflow://engine";
 const LOCALE_EVENT: &str = "whisperflow://locale";
@@ -31,9 +37,6 @@ const ISLAND_WINDOW_LABEL: &str = "island";
 const ISLAND_MODE_EVENT: &str = "whisperflow://island-mode";
 const ISLAND_TOP_MARGIN: f64 = 6.0;
 const ISLAND_BOTTOM_MARGIN: f64 = 6.0;
-const EXPAND_BLUR_GRACE: Duration = Duration::from_millis(250);
-const COLLAPSE_SHRINK_DELAY: Duration = Duration::from_millis(200);
-const DRAG_SNAP_DEBOUNCE: Duration = Duration::from_millis(260);
 
 struct EngineStartGate(tokio::sync::Mutex<()>);
 
@@ -41,23 +44,13 @@ pub struct AppState {
     paths: Paths,
     settings: Mutex<AppSettings>,
     history: Mutex<Vec<HistoryItem>>,
-    snapshot: Mutex<StateSnapshot>,
     recorder: Mutex<Option<audio::AudioRecorder>>,
     engine: Mutex<engine::ManagedEngine>,
-    hide_gen: AtomicU64,
-    transcribe_gen: AtomicU64,
-    pending_stop: AtomicBool,
-    from_ui: AtomicBool,
-    duration_capped: AtomicBool,
+    boot_at: Instant,
+    sm: Mutex<AppStateMachine>,
     started_at: Mutex<Option<Instant>>,
     download_cancel: Arc<AtomicBool>,
     active_context: Mutex<context::ForegroundContext>,
-    island_ctrl: Mutex<IslandController>,
-    island_gen: AtomicU64,
-    drag_snap_gen: AtomicU64,
-    island_placing: AtomicBool,
-    dialog_open: AtomicBool,
-    enrolling_speaker: AtomicBool,
 }
 
 impl AppState {
@@ -90,116 +83,18 @@ impl AppState {
             paths,
             history: Mutex::new(history),
             settings: Mutex::new(settings),
-            snapshot: Mutex::new(StateSnapshot::idle()),
             recorder: Mutex::new(None),
             engine: Mutex::new(engine::ManagedEngine::default()),
-            hide_gen: AtomicU64::new(0),
-            transcribe_gen: AtomicU64::new(0),
-            pending_stop: AtomicBool::new(false),
-            from_ui: AtomicBool::new(false),
-            duration_capped: AtomicBool::new(false),
+            boot_at: Instant::now(),
+            sm: Mutex::new(AppStateMachine::new()),
             started_at: Mutex::new(None),
             download_cancel: Arc::new(AtomicBool::new(false)),
             active_context: Mutex::new(context::ForegroundContext::default()),
-            island_ctrl: Mutex::new(IslandController::default()),
-            island_gen: AtomicU64::new(0),
-            drag_snap_gen: AtomicU64::new(0),
-            island_placing: AtomicBool::new(false),
-            dialog_open: AtomicBool::new(false),
-            enrolling_speaker: AtomicBool::new(false),
         }
     }
-}
 
-#[derive(Debug, Clone)]
-struct IslandController {
-    mode: IslandMode,
-    expanded_at: Option<Instant>,
-}
-
-impl Default for IslandController {
-    fn default() -> Self {
-        Self {
-            mode: IslandMode::Idle,
-            expanded_at: None,
-        }
-    }
-}
-
-impl IslandController {
-    fn transition(&mut self, target: IslandMode, now: Instant) -> bool {
-        let was_expanded = self.mode == IslandMode::Expanded;
-        self.mode = target;
-        self.expanded_at = if target == IslandMode::Expanded {
-            Some(now)
-        } else {
-            None
-        };
-        was_expanded
-    }
-
-    fn should_collapse_on_blur(&self, dialog_open: bool, now: Instant) -> bool {
-        self.mode == IslandMode::Expanded
-            && !dialog_open
-            && self
-                .expanded_at
-                .map(|started| now.saturating_duration_since(started) >= EXPAND_BLUR_GRACE)
-                .unwrap_or(false)
-    }
-}
-
-fn try_begin_recording(snap: &mut StateSnapshot, enrolling: &AtomicBool) -> bool {
-    if enrolling.load(Ordering::SeqCst) {
-        return false;
-    }
-    if snap.state == "recording" || snap.state == "transcribing" {
-        return false;
-    }
-    *snap = StateSnapshot {
-        state: "recording".into(),
-        text: String::new(),
-        error: None,
-        elapsed_ms: 0,
-        pasted: false,
-    };
-    true
-}
-
-fn try_begin_enrollment(snap: &StateSnapshot, enrolling: &AtomicBool) -> Result<(), bool> {
-    if snap.state == "recording" || snap.state == "transcribing" {
-        return Err(true);
-    }
-    if enrolling
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return Err(false);
-    }
-    Ok(())
-}
-
-fn can_repaste_in_phase(phase: &str) -> bool {
-    phase != "recording" && phase != "transcribing"
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum IslandMode {
-    Idle,
-    Active,
-    Toast,
-    Expanded,
-}
-
-impl IslandMode {
-    fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "idle" => Some(Self::Idle),
-            "active" => Some(Self::Active),
-            "toast" => Some(Self::Toast),
-            "expanded" => Some(Self::Expanded),
-            _ => None,
-        }
+    fn now_ms(&self) -> u64 {
+        millis(self.boot_at.elapsed())
     }
 }
 
@@ -209,22 +104,40 @@ struct IslandLayoutPayload {
     dock: String,
 }
 
-struct FlagGuard<'a> {
-    flag: &'a AtomicBool,
+struct PlacingGuard {
+    app: AppHandle,
 }
 
-impl Drop for FlagGuard<'_> {
+impl Drop for PlacingGuard {
     fn drop(&mut self) {
-        self.flag.store(false, Ordering::SeqCst);
+        let state = self.app.state::<AppState>();
+        let _ = lock(&state.sm).handle(Event::WindowPlacingChanged { placing: false });
+    }
+}
+
+struct DialogGuard<'a> {
+    state: &'a AppState,
+}
+
+impl Drop for DialogGuard<'_> {
+    fn drop(&mut self) {
+        let _ = lock(&self.state.sm).handle(Event::DialogOpenChanged { open: false });
+    }
+}
+
+struct EnrollmentGuard {
+    app: AppHandle,
+}
+
+impl Drop for EnrollmentGuard {
+    fn drop(&mut self) {
+        let state = self.app.state::<AppState>();
+        let _ = lock(&state.sm).handle(Event::FinishSpeakerEnrollment);
     }
 }
 
 fn island_window_size(mode: IslandMode) -> (f64, f64) {
-    match mode {
-        IslandMode::Idle => (180.0, 56.0),
-        IslandMode::Active | IslandMode::Toast => (344.0, 76.0),
-        IslandMode::Expanded => (404.0, 468.0),
-    }
+    mode.window_size()
 }
 
 pub(crate) fn compute_island_origin(
@@ -262,27 +175,6 @@ pub(crate) fn choose_dock_from_position(
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct StateSnapshot {
-    state: String,
-    text: String,
-    error: Option<String>,
-    elapsed_ms: u64,
-    pasted: bool,
-}
-
-impl StateSnapshot {
-    fn idle() -> Self {
-        Self {
-            state: "idle".into(),
-            text: String::new(),
-            error: None,
-            elapsed_ms: 0,
-            pasted: false,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize)]
 struct LevelPayload {
     level: f32,
     bars: Vec<f32>,
@@ -293,8 +185,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 fn live_snapshot(state: &AppState) -> StateSnapshot {
-    let mut snap = lock(&state.snapshot).clone();
-    if snap.state == "recording" {
+    let mut snap = lock(&state.sm).snapshot().clone();
+    if snap.state == DictationPhase::Recording.as_str() {
         if let Some(started) = *lock(&state.started_at) {
             snap.elapsed_ms = millis(started.elapsed());
         }
@@ -317,17 +209,8 @@ async fn emit_engine_status(app: &AppHandle) {
     let _ = app.emit(ENGINE_EVENT, status);
 }
 
-fn should_surface_session_event(current: u64, session: u64) -> bool {
-    current == session
-}
-
 fn session_is_current(app: &AppHandle, session: u64) -> bool {
-    should_surface_session_event(
-        app.state::<AppState>()
-            .transcribe_gen
-            .load(Ordering::SeqCst),
-        session,
-    )
+    lock(&app.state::<AppState>().sm).is_session_current(session)
 }
 
 async fn ensure_managed_engine_ready(
@@ -341,52 +224,62 @@ async fn ensure_managed_engine_ready(
     let _gate = gate.0.lock().await;
 
     let url = settings.asr_url();
-    if engine::check_asr_health(&url).await.ok {
-        emit_engine_status(app).await;
-        return Ok(true);
-    }
-    if settings.asr_mode != "managed" {
-        return Err(engine::format_transcribe_connect_error(
-            &settings.locale,
-            &url,
-        ));
-    }
-    if session.is_some_and(|id| !session_is_current(app, id)) {
-        return Ok(false);
-    }
-    let running = {
-        let state = app.state::<AppState>();
-        let mut engine = lock(&state.engine);
-        engine.status(&settings.asr_mode, false).managed_by_self
-    };
-    if !running {
-        let handle = app.clone();
-        let settings_clone = settings.clone();
-        let started = tauri::async_runtime::spawn_blocking(move || {
-            let state = handle.state::<AppState>();
-            let mut engine = lock(&state.engine);
-            engine.start(&settings_clone)
-        })
-        .await
-        .map_err(|e| format!("engine start join: {e}"))?;
-        if let Err(error) = started {
-            return Err(engine::format_engine_start_error(&error, &settings.locale));
-        }
-        emit_engine_status(app).await;
-    }
-    let deadline = Instant::now() + timeout;
+    let mode = AsrMode::parse(&settings.asr_mode);
+    let timeout_ms = millis(timeout);
+    let started_wait = Instant::now();
+    let mut spawned_this_wake = false;
+
     loop {
-        if session.is_some_and(|id| !session_is_current(app, id)) {
-            return Ok(false);
+        let health_ok = engine::check_asr_health(&url).await.ok;
+        let managed_running = {
+            let state = app.state::<AppState>();
+            let mut engine = lock(&state.engine);
+            engine.status(&settings.asr_mode, false).managed_by_self
+        };
+        let session_current = session.is_none_or(|id| session_is_current(app, id));
+        let decision = state_machine::decide_engine_wake_step(WakeStepInput {
+            mode,
+            health_ok,
+            managed_running: managed_running || spawned_this_wake,
+            session_current,
+            elapsed_ms: millis(started_wait.elapsed()),
+            timeout_ms,
+        });
+        match decision {
+            WakeDecision::Ready => {
+                emit_engine_status(app).await;
+                return Ok(true);
+            }
+            WakeDecision::FailExternalUnreachable => {
+                return Err(engine::format_transcribe_connect_error(
+                    &settings.locale,
+                    &url,
+                ));
+            }
+            WakeDecision::Cancelled => return Ok(false),
+            WakeDecision::SpawnManagedThenPoll => {
+                let handle = app.clone();
+                let settings_clone = settings.clone();
+                let started = tauri::async_runtime::spawn_blocking(move || {
+                    let state = handle.state::<AppState>();
+                    let mut engine = lock(&state.engine);
+                    engine.start(&settings_clone)
+                })
+                .await
+                .map_err(|e| format!("engine start join: {e}"))?;
+                if let Err(error) = started {
+                    return Err(engine::format_engine_start_error(&error, &settings.locale));
+                }
+                spawned_this_wake = true;
+                emit_engine_status(app).await;
+            }
+            WakeDecision::PollWait => {
+                tokio::time::sleep(poll_every).await;
+            }
+            WakeDecision::FailTimeout => {
+                return Err(engine::format_engine_wake_timeout(&settings.locale));
+            }
         }
-        if engine::check_asr_health(&url).await.ok {
-            emit_engine_status(app).await;
-            return Ok(true);
-        }
-        if Instant::now() >= deadline {
-            return Err(engine::format_engine_wake_timeout(&settings.locale));
-        }
-        tokio::time::sleep(poll_every).await;
     }
 }
 
@@ -411,25 +304,6 @@ async fn auto_start_managed_engine(app: AppHandle) {
     {
         eprintln!("whisper-flow auto-start engine: {error}");
     }
-}
-
-fn emit_state(
-    app: &AppHandle,
-    state: &str,
-    text: &str,
-    error: Option<String>,
-    elapsed_ms: u64,
-    pasted: bool,
-) {
-    let snap = StateSnapshot {
-        state: state.to_string(),
-        text: text.to_string(),
-        error,
-        elapsed_ms,
-        pasted,
-    };
-    *lock(&app.state::<AppState>().snapshot) = snap.clone();
-    let _ = app.emit(STATE_EVENT, snap);
 }
 
 fn island_window(app: &AppHandle) -> Option<WebviewWindow> {
@@ -463,12 +337,11 @@ fn logical_work_area(monitor: &tauri::Monitor) -> (f64, f64, f64, f64) {
 }
 
 fn place_island_window(app: &AppHandle, window: &WebviewWindow, mode: IslandMode, dock: &str) {
-    let state = app.state::<AppState>();
-    state.drag_snap_gen.fetch_add(1, Ordering::SeqCst);
-    state.island_placing.store(true, Ordering::SeqCst);
-    let _guard = FlagGuard {
-        flag: &state.island_placing,
-    };
+    {
+        let state = app.state::<AppState>();
+        let _ = lock(&state.sm).handle(Event::WindowPlacingChanged { placing: true });
+    }
+    let _guard = PlacingGuard { app: app.clone() };
     let (win_w, win_h) = island_window_size(mode);
     let _ = window.set_size(LogicalSize::new(win_w, win_h));
     if let Some(monitor) = island_monitor(window) {
@@ -482,117 +355,262 @@ fn emit_island_layout(app: &AppHandle, payload: &IslandLayoutPayload) {
     let _ = app.emit(ISLAND_MODE_EVENT, payload.clone());
 }
 
-fn apply_island_mode(app: &AppHandle, target: IslandMode, immediate_shrink: bool) -> IslandLayoutPayload {
-    let state = app.state::<AppState>();
-    let dock = config::normalize_island_dock(&lock(&state.settings).island_dock);
-    let payload = IslandLayoutPayload {
-        mode: target,
-        dock: dock.clone(),
-    };
-
-    let (gen, was_expanded) = {
-        let mut ctrl = lock(&state.island_ctrl);
-        let gen = state.island_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let was_expanded = ctrl.transition(target, Instant::now());
-        (gen, was_expanded)
-    };
-
-    let deferred_collapse = target != IslandMode::Expanded && was_expanded && !immediate_shrink;
-    let app_ui = app.clone();
-    let dock_ui = dock.clone();
-    let _ = app.run_on_main_thread(move || {
-        let state = app_ui.state::<AppState>();
-        if state.island_gen.load(Ordering::SeqCst) != gen {
-            return;
-        }
-        let Some(window) = island_window(&app_ui) else {
-            return;
-        };
-        if target == IslandMode::Expanded {
-            place_island_window(&app_ui, &window, target, &dock_ui);
-            let _ = window.set_focusable(true);
-            let _ = window.show();
-            let _ = window.set_focus();
-        } else {
-            let _ = window.set_focusable(false);
-            if !deferred_collapse {
-                if was_expanded && window.is_focused().unwrap_or(false) {
-                    let _ = window.hide();
+/// Dispatches an event through `AppStateMachine` under strict lock ordering (`sm` -> `recorder`),
+/// extracts any `AudioRecorder` that must be dropped or finished while still holding `sm`, and
+/// executes all side effects AFTER releasing every mutex.
+fn dispatch_event(app: &AppHandle, event: Event) -> Vec<Effect> {
+    let (effects, finish_recorder_opt, drop_recorder_opt) = {
+        let state = app.state::<AppState>();
+        let mut sm = lock(&state.sm);
+        let effects = sm.handle(event);
+        let mut finish_rec = None;
+        let mut drop_rec = None;
+        let mut started_recording = false;
+        let mut clear_started = false;
+        for effect in &effects {
+            match effect {
+                Effect::OpenMicrophone { .. } => started_recording = true,
+                Effect::DropStoredRecorder => {
+                    drop_rec = lock(&state.recorder).take();
+                    clear_started = true;
                 }
-                place_island_window(&app_ui, &window, target, &dock_ui);
-                let _ = window.show();
+                Effect::TakeAndFinishRecorder { .. } => {
+                    finish_rec = lock(&state.recorder).take();
+                }
+                _ => {}
             }
         }
-    });
+        if started_recording {
+            *lock(&state.started_at) = Some(Instant::now());
+        } else if clear_started {
+            *lock(&state.started_at) = None;
+        }
+        (effects, finish_rec, drop_rec)
+    };
+    drop(drop_recorder_opt);
+    execute_effects(app, &effects, finish_recorder_opt);
+    effects
+}
 
-    emit_island_layout(app, &payload);
-
-    if deferred_collapse {
-        let app = app.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(COLLAPSE_SHRINK_DELAY).await;
-            let app_ui = app.clone();
-            let _ = app.run_on_main_thread(move || {
-                let state = app_ui.state::<AppState>();
-                if state.island_gen.load(Ordering::SeqCst) != gen {
-                    return;
-                }
-                let mode = lock(&state.island_ctrl).mode;
-                let dock = config::normalize_island_dock(&lock(&state.settings).island_dock);
-                if let Some(window) = island_window(&app_ui) {
-                    if window.is_focused().unwrap_or(false) {
-                        let _ = window.hide();
+fn execute_effects(
+    app: &AppHandle,
+    effects: &[Effect],
+    mut recorder_for_finish: Option<audio::AudioRecorder>,
+) {
+    for effect in effects {
+        match effect {
+            Effect::ApplyIslandWindow {
+                gen,
+                target,
+                was_expanded,
+                focusable,
+                deferred_collapse,
+            } => {
+                let gen = *gen;
+                let target = *target;
+                let was_expanded = *was_expanded;
+                let focusable = *focusable;
+                let deferred_collapse = *deferred_collapse;
+                let dock_ui = config::normalize_island_dock(
+                    &lock(&app.state::<AppState>().settings).island_dock,
+                );
+                let app_ui = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    let state = app_ui.state::<AppState>();
+                    if lock(&state.sm).island_gen() != gen {
+                        return;
                     }
-                    place_island_window(&app_ui, &window, mode, &dock);
-                    let _ = window.show();
+                    let Some(window) = island_window(&app_ui) else {
+                        return;
+                    };
+                    if focusable {
+                        place_island_window(&app_ui, &window, target, &dock_ui);
+                        let _ = window.set_focusable(true);
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                    } else {
+                        let _ = window.set_focusable(false);
+                        if !deferred_collapse {
+                            if was_expanded && window.is_focused().unwrap_or(false) {
+                                let _ = window.hide();
+                            }
+                            place_island_window(&app_ui, &window, target, &dock_ui);
+                            let _ = window.show();
+                        }
+                    }
+                });
+            }
+            Effect::EmitIslandLayout { mode } => {
+                let dock = config::normalize_island_dock(
+                    &lock(&app.state::<AppState>().settings).island_dock,
+                );
+                emit_island_layout(app, &IslandLayoutPayload { mode: *mode, dock });
+            }
+            Effect::ScheduleDeferredCollapse { gen, delay_ms } => {
+                let gen = *gen;
+                let delay_ms = *delay_ms;
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    let _ = dispatch_event(&app, Event::DeferredCollapseElapsed { gen });
+                });
+            }
+            Effect::CompleteDeferredCollapse {
+                gen,
+                mode,
+                focusable,
+            } => {
+                let gen = *gen;
+                let mode = *mode;
+                let focusable = *focusable;
+                let app_ui = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    let state = app_ui.state::<AppState>();
+                    if lock(&state.sm).island_gen() != gen {
+                        return;
+                    }
+                    let dock = config::normalize_island_dock(&lock(&state.settings).island_dock);
+                    if let Some(window) = island_window(&app_ui) {
+                        let _ = window.set_focusable(focusable);
+                        if !focusable && window.is_focused().unwrap_or(false) {
+                            let _ = window.hide();
+                        }
+                        place_island_window(&app_ui, &window, mode, &dock);
+                        let _ = window.show();
+                    }
+                });
+            }
+            Effect::ScheduleDragSnap { gen, delay_ms } => {
+                let gen = *gen;
+                let delay_ms = *delay_ms;
+                let app_snap = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    let _ = dispatch_event(&app_snap, Event::DragSnapElapsed { gen });
+                });
+            }
+            Effect::SnapIslandDock => {
+                let _ = snap_island_dock(app.clone(), None);
+            }
+            Effect::EmitState(snap) => {
+                let _ = app.emit(STATE_EVENT, snap.clone());
+            }
+            Effect::CaptureForegroundContext { session, delay_ms } => {
+                let session = *session;
+                match delay_ms {
+                    None => {
+                        *lock(&app.state::<AppState>().active_context) =
+                            context::detect_foreground_context();
+                    }
+                    Some(delay) => {
+                        let delay = *delay;
+                        let app_ctx = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(delay)).await;
+                            if !session_is_current(&app_ctx, session) {
+                                return;
+                            }
+                            let ctx = tauri::async_runtime::spawn_blocking(
+                                context::detect_foreground_context,
+                            )
+                            .await
+                            .unwrap_or_default();
+                            if session_is_current(&app_ctx, session) {
+                                *lock(&app_ctx.state::<AppState>().active_context) = ctx;
+                            }
+                        });
+                    }
                 }
-            });
-        });
+            }
+            Effect::StartElapsedTicker { session } => {
+                start_elapsed_ticker(app, *session);
+            }
+            Effect::StartMaxDurationWatch { session } => {
+                start_max_duration_watch(app, *session);
+            }
+            Effect::OpenMicrophone { session } => {
+                let session = *session;
+                let app_thread = app.clone();
+                if let Err(error) = std::thread::Builder::new()
+                    .name("whisper-flow-start-mic".into())
+                    .spawn(move || open_microphone(app_thread, session))
+                {
+                    let state = app.state::<AppState>();
+                    let locale = lock(&state.settings).locale.clone();
+                    let now = state.now_ms();
+                    let _ = dispatch_event(
+                        app,
+                        Event::MicOpenFailed {
+                            session,
+                            error: audio::format_audio_user_error(
+                                &format!("audio thread: {error}"),
+                                &locale,
+                            ),
+                            now_ms: now,
+                        },
+                    );
+                }
+            }
+            Effect::FinishRecorder {
+                session,
+                duration_capped,
+            }
+            | Effect::TakeAndFinishRecorder {
+                session,
+                duration_capped,
+            } => {
+                if let Some(recorder) = recorder_for_finish.take() {
+                    finish_recorder(app, recorder, *session, *duration_capped);
+                }
+            }
+            Effect::ScheduleReturnToIdle { gen, delay_ms } => {
+                let gen = *gen;
+                let delay_ms = *delay_ms;
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    let now = app.state::<AppState>().now_ms();
+                    let _ = dispatch_event(&app, Event::ReturnToIdleElapsed { gen, now_ms: now });
+                });
+            }
+            Effect::StoreRecorder
+            | Effect::DropRecorder
+            | Effect::DropStoredRecorder
+            | Effect::EnrollmentStarted
+            | Effect::EnrollmentRejected(_)
+            | Effect::RepasteSkippedEmpty
+            | Effect::RepasteRejectedBusy
+            | Effect::WaitRepasteFocusYield { .. }
+            | Effect::ExecuteRepaste { .. }
+            | Effect::RepasteAbortedBusy => {}
+        }
     }
-
-    payload
+    drop(recorder_for_finish);
 }
 
-fn schedule_return_to_idle(app: &AppHandle, delay_ms: u64) {
-    let app = app.clone();
-    let gen = app
-        .state::<AppState>()
-        .hide_gen
-        .fetch_add(1, Ordering::SeqCst)
-        + 1;
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-        let state = app.state::<AppState>();
-        if state.hide_gen.load(Ordering::SeqCst) != gen {
-            return;
-        }
-        let phase = lock(&state.snapshot).state.clone();
-        if phase == "recording" || phase == "transcribing" {
-            return;
-        }
-        emit_state(&app, "idle", "", None, 0, false);
-        collapse_island_if_needed(&app, IslandMode::Idle, true);
-    });
-}
-
-fn collapse_island_if_needed(app: &AppHandle, target: IslandMode, immediate: bool) {
-    if lock(&app.state::<AppState>().island_ctrl).mode != IslandMode::Expanded {
-        apply_island_mode(app, target, immediate);
-    }
+fn apply_island_mode(
+    app: &AppHandle,
+    target: IslandMode,
+    immediate_shrink: bool,
+) -> IslandLayoutPayload {
+    let state = app.state::<AppState>();
+    let now = state.now_ms();
+    let _ = dispatch_event(
+        app,
+        Event::SetIslandMode {
+            target,
+            immediate_shrink,
+            now_ms: now,
+        },
+    );
+    let mode = lock(&state.sm).island_mode();
+    let dock = config::normalize_island_dock(&lock(&state.settings).island_dock);
+    IslandLayoutPayload { mode, dock }
 }
 
 fn toggle_island_expanded(app: &AppHandle) {
-    let state = app.state::<AppState>();
-    let phase = lock(&state.snapshot).state.clone();
-    if !can_repaste_in_phase(&phase) {
-        return;
-    }
-    let next = if lock(&state.island_ctrl).mode == IslandMode::Expanded {
-        IslandMode::Idle
-    } else {
-        IslandMode::Expanded
-    };
-    apply_island_mode(app, next, true);
+    let now = app.state::<AppState>().now_ms();
+    let _ = dispatch_event(app, Event::TrayToggleIsland { now_ms: now });
 }
 
 fn start_elapsed_ticker(app: &AppHandle, session: u64) {
@@ -606,7 +624,7 @@ fn start_elapsed_ticker(app: &AppHandle, session: u64) {
                 return;
             }
             let snap = live_snapshot(&app.state::<AppState>());
-            if snap.state != "recording" {
+            if snap.state != DictationPhase::Recording.as_str() {
                 return;
             }
             let _ = app.emit(STATE_EVENT, snap);
@@ -618,77 +636,8 @@ fn start_max_duration_watch(app: &AppHandle, session: u64) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(audio::MAX_RECORD_SECS)).await;
-        if !session_is_current(&app, session) {
-            return;
-        }
-        if lock(&app.state::<AppState>().snapshot).state != "recording" {
-            return;
-        }
-        app.state::<AppState>()
-            .duration_capped
-            .store(true, Ordering::SeqCst);
-        stop_and_transcribe(&app);
+        let _ = dispatch_event(&app, Event::MaxDurationReached { session });
     });
-}
-
-fn start_recording(app: &AppHandle, from_ui: bool) {
-    let state = app.state::<AppState>();
-    {
-        let mut snap = lock(&state.snapshot);
-        if !try_begin_recording(&mut snap, &state.enrolling_speaker) {
-            return;
-        }
-    }
-    state.pending_stop.store(false, Ordering::SeqCst);
-    state.from_ui.store(from_ui, Ordering::SeqCst);
-    state.duration_capped.store(false, Ordering::SeqCst);
-    state.hide_gen.fetch_add(1, Ordering::SeqCst);
-    *lock(&state.started_at) = Some(Instant::now());
-    let session = state.transcribe_gen.fetch_add(1, Ordering::SeqCst) + 1;
-    let was_expanded = lock(&state.island_ctrl).mode == IslandMode::Expanded;
-    if !was_expanded {
-        *lock(&state.active_context) = context::detect_foreground_context();
-        apply_island_mode(app, IslandMode::Active, true);
-    } else {
-        apply_island_mode(app, IslandMode::Active, true);
-        let app_ctx = app.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(160)).await;
-            if !session_is_current(&app_ctx, session) {
-                return;
-            }
-            let ctx = tauri::async_runtime::spawn_blocking(context::detect_foreground_context)
-                .await
-                .unwrap_or_default();
-            if session_is_current(&app_ctx, session) {
-                *lock(&app_ctx.state::<AppState>().active_context) = ctx;
-            }
-        });
-    }
-    let _ = app.emit(STATE_EVENT, lock(&state.snapshot).clone());
-    start_elapsed_ticker(app, session);
-    start_max_duration_watch(app, session);
-
-    let app_thread = app.clone();
-    if let Err(error) = std::thread::Builder::new()
-        .name("whisper-flow-start-mic".into())
-        .spawn(move || open_microphone(app_thread, session))
-    {
-        let locale = lock(&app.state::<AppState>().settings).locale.clone();
-        emit_state(
-            app,
-            "error",
-            "",
-            Some(audio::format_audio_user_error(
-                &format!("audio thread: {error}"),
-                &locale,
-            )),
-            0,
-            false,
-        );
-        collapse_island_if_needed(app, IslandMode::Toast, true);
-        schedule_return_to_idle(app, 2600);
-    }
 }
 
 fn open_microphone(app: AppHandle, session: u64) {
@@ -699,151 +648,140 @@ fn open_microphone(app: AppHandle, session: u64) {
             let _ = app_cb.emit("whisperflow://level", LevelPayload { level, bars });
         },
         move |error| {
-            if !session_is_current(&app_err, session) {
-                return;
-            }
-            if lock(&app_err.state::<AppState>().snapshot).state != "recording" {
-                return;
-            }
-            app_err
-                .state::<AppState>()
-                .transcribe_gen
-                .fetch_add(1, Ordering::SeqCst);
-            let _ = lock(&app_err.state::<AppState>().recorder).take();
-            let locale = lock(&app_err.state::<AppState>().settings).locale.clone();
+            let state = app_err.state::<AppState>();
+            let locale = lock(&state.settings).locale.clone();
+            let now = state.now_ms();
             let message = audio::format_audio_user_error(&error, &locale);
-            collapse_island_if_needed(&app_err, IslandMode::Toast, true);
-            emit_state(&app_err, "error", "", Some(message), 0, false);
-            schedule_return_to_idle(&app_err, 2600);
+            let _ = dispatch_event(
+                &app_err,
+                Event::MicStreamError {
+                    session,
+                    error: message,
+                    now_ms: now,
+                },
+            );
         },
     ) {
         Ok(recorder) => {
-            let state = app.state::<AppState>();
-            if !should_surface_session_event(
-                state.transcribe_gen.load(Ordering::SeqCst),
-                session,
-            ) {
-                drop(recorder);
-                return;
-            }
-            if state.pending_stop.swap(false, Ordering::SeqCst) {
-                finish_recorder(&app, recorder, session);
-                return;
-            }
-            *lock(&state.recorder) = Some(recorder);
-            if state.pending_stop.swap(false, Ordering::SeqCst) {
-                if let Some(recorder) = lock(&state.recorder).take() {
-                    finish_recorder(&app, recorder, session);
+            let (effects, finish_rec, drop_rec, replaced_old) = {
+                let state = app.state::<AppState>();
+                let mut sm = lock(&state.sm);
+                let effects = sm.handle(Event::MicReady { session });
+                let mut rec = Some(recorder);
+                let mut finish_rec = None;
+                let mut replaced_old = None;
+                for effect in &effects {
+                    match effect {
+                        Effect::StoreRecorder => {
+                            if let Some(r) = rec.take() {
+                                replaced_old = lock(&state.recorder).replace(r);
+                            }
+                        }
+                        Effect::FinishRecorder { .. } => {
+                            finish_rec = rec.take();
+                        }
+                        _ => {}
+                    }
                 }
-            }
+                (effects, finish_rec, rec, replaced_old)
+            };
+            drop(drop_rec);
+            drop(replaced_old);
+            execute_effects(&app, &effects, finish_rec);
         }
         Err(error) => {
-            if !session_is_current(&app, session) {
-                return;
-            }
-            let locale = lock(&app.state::<AppState>().settings).locale.clone();
-            collapse_island_if_needed(&app, IslandMode::Toast, true);
-            emit_state(
+            let state = app.state::<AppState>();
+            let locale = lock(&state.settings).locale.clone();
+            let now = state.now_ms();
+            let _ = dispatch_event(
                 &app,
-                "error",
-                "",
-                Some(audio::format_audio_user_error(&error, &locale)),
-                0,
-                false,
+                Event::MicOpenFailed {
+                    session,
+                    error: audio::format_audio_user_error(&error, &locale),
+                    now_ms: now,
+                },
             );
-            schedule_return_to_idle(&app, 2600);
         }
     }
 }
 
-fn stop_and_transcribe(app: &AppHandle) {
-    let state = app.state::<AppState>();
-    if lock(&state.snapshot).state != "recording" {
-        return;
-    }
-    let session = state.transcribe_gen.load(Ordering::SeqCst);
-    let recorder = lock(&state.recorder).take();
-    if let Some(recorder) = recorder {
-        finish_recorder(app, recorder, session);
-    } else {
-        state.pending_stop.store(true, Ordering::SeqCst);
-    }
-}
-
-fn finish_recorder(app: &AppHandle, recorder: audio::AudioRecorder, session: u64) {
+fn finish_recorder(
+    app: &AppHandle,
+    recorder: audio::AudioRecorder,
+    session: u64,
+    duration_capped: bool,
+) {
     let elapsed = lock(&app.state::<AppState>().started_at)
         .map(|t0| millis(t0.elapsed()))
         .unwrap_or(0);
     let locale = lock(&app.state::<AppState>().settings).locale.clone();
-    let capped = app
-        .state::<AppState>()
-        .duration_capped
-        .swap(false, Ordering::SeqCst);
-    let transcribe_text = if capped {
+    let transcribe_text = if duration_capped {
         audio::format_max_duration_notice(&locale)
     } else {
         String::new()
     };
-    emit_state(app, "transcribing", &transcribe_text, None, elapsed, false);
+    if let Some(snap) =
+        lock(&app.state::<AppState>().sm).set_transcribing_notice(session, transcribe_text, elapsed)
+    {
+        let _ = app.emit(STATE_EVENT, snap);
+    }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let encoded = tauri::async_runtime::spawn_blocking(move || recorder.stop_and_encode_wav())
-            .await;
+        let encoded =
+            tauri::async_runtime::spawn_blocking(move || recorder.stop_and_encode_wav()).await;
         match encoded {
             Ok(Ok((wav, duration_ms))) => {
                 complete_transcription(app, wav, duration_ms.max(elapsed), session).await;
             }
             Ok(Err(error)) => {
-                let locale = lock(&app.state::<AppState>().settings).locale.clone();
-                emit_state(
+                let state = app.state::<AppState>();
+                let locale = lock(&state.settings).locale.clone();
+                let now = state.now_ms();
+                let _ = dispatch_event(
                     &app,
-                    "error",
-                    "",
-                    Some(error.to_user_message(&locale)),
-                    elapsed,
-                    false,
+                    Event::TranscriptionFailed {
+                        session,
+                        error: error.to_user_message(&locale),
+                        duration_ms: elapsed,
+                        now_ms: now,
+                    },
                 );
-                collapse_island_if_needed(&app, IslandMode::Toast, true);
-                schedule_return_to_idle(&app, 2600);
             }
             Err(error) => {
-                let locale = lock(&app.state::<AppState>().settings).locale.clone();
-                emit_state(
+                let state = app.state::<AppState>();
+                let locale = lock(&state.settings).locale.clone();
+                let now = state.now_ms();
+                let _ = dispatch_event(
                     &app,
-                    "error",
-                    "",
-                    Some(audio::format_audio_user_error(
-                        &format!("encode join: {error}"),
-                        &locale,
-                    )),
-                    elapsed,
-                    false,
+                    Event::TranscriptionFailed {
+                        session,
+                        error: audio::format_audio_user_error(
+                            &format!("encode join: {error}"),
+                            &locale,
+                        ),
+                        duration_ms: elapsed,
+                        now_ms: now,
+                    },
                 );
-                collapse_island_if_needed(&app, IslandMode::Toast, true);
-                schedule_return_to_idle(&app, 2600);
             }
         }
     });
 }
 
 fn toggle_recording(app: &AppHandle, from_ui: bool) {
-    let phase = lock(&app.state::<AppState>().snapshot).state.clone();
-    if phase == "recording" {
-        stop_and_transcribe(app);
-    } else if phase != "transcribing" {
-        start_recording(app, from_ui);
-    }
+    let now = app.state::<AppState>().now_ms();
+    let _ = dispatch_event(
+        app,
+        Event::ToggleRecording {
+            from_ui,
+            now_ms: now,
+        },
+    );
 }
 
 fn cancel_recording(app: &AppHandle) {
-    let state = app.state::<AppState>();
-    state.transcribe_gen.fetch_add(1, Ordering::SeqCst);
-    state.pending_stop.store(true, Ordering::SeqCst);
-    let _ = lock(&state.recorder).take();
-    *lock(&state.started_at) = None;
-    state.hide_gen.fetch_add(1, Ordering::SeqCst);
-    emit_state(app, "idle", "", None, 0, false);
-    collapse_island_if_needed(app, IslandMode::Idle, true);
+    let now = app.state::<AppState>().now_ms();
+    let _ = dispatch_event(app, Event::CancelRecording { now_ms: now });
 }
 
 async fn complete_transcription(app: AppHandle, wav: Vec<u8>, duration_ms: u64, session: u64) {
@@ -854,17 +792,15 @@ async fn complete_transcription(app: AppHandle, wav: Vec<u8>, duration_ms: u64, 
     if settings.asr_mode == "managed" {
         let healthy = engine::check_asr_health(&settings.asr_url()).await.ok;
         if !healthy {
-            if !session_is_current(&app, session) {
+            if let Some(snap) = lock(&app.state::<AppState>().sm).set_transcribing_notice(
+                session,
+                engine::waking_engine_message(&settings.locale),
+                duration_ms,
+            ) {
+                let _ = app.emit(STATE_EVENT, snap);
+            } else {
                 return;
             }
-            emit_state(
-                &app,
-                "transcribing",
-                engine::waking_engine_message(&settings.locale),
-                None,
-                duration_ms,
-                false,
-            );
             match ensure_managed_engine_ready(
                 &app,
                 &settings,
@@ -877,9 +813,16 @@ async fn complete_transcription(app: AppHandle, wav: Vec<u8>, duration_ms: u64, 
                 Ok(true) => {}
                 Ok(false) => return,
                 Err(error) => {
-                    emit_state(&app, "error", "", Some(error), duration_ms, false);
-                    collapse_island_if_needed(&app, IslandMode::Toast, true);
-                    schedule_return_to_idle(&app, 2600);
+                    let now = app.state::<AppState>().now_ms();
+                    let _ = dispatch_event(
+                        &app,
+                        Event::TranscriptionFailed {
+                            session,
+                            error,
+                            duration_ms,
+                            now_ms: now,
+                        },
+                    );
                     return;
                 }
             }
@@ -899,29 +842,32 @@ async fn complete_transcription(app: AppHandle, wav: Vec<u8>, duration_ms: u64, 
             if !session_is_current(&app, session) {
                 return;
             }
+            let from_ui = lock(&app.state::<AppState>().sm).from_ui();
+            let paste_plan = state_machine::plan_dictation_paste(
+                settings.auto_paste,
+                &result.text,
+                from_ui,
+                settings.restore_clipboard,
+                settings.clipboard_restore_ms,
+            );
             let mut pasted = false;
             let mut paste_notice = None;
-            if settings.auto_paste && !result.text.is_empty() {
-                let from_ui = app.state::<AppState>().from_ui.load(Ordering::SeqCst);
-                let restore = settings.restore_clipboard;
-                let restore_ms = settings.clipboard_restore_ms.clamp(50, 2_000);
+            if paste_plan.should_paste {
                 let text = result.text.clone();
                 match tauri::async_runtime::spawn_blocking(move || {
                     paste::paste_text_at_cursor(
                         &text,
                         paste::PasteOptions {
-                            restore_clipboard: restore,
-                            restore_delay: Duration::from_millis(restore_ms),
-                            simulate_keys: !from_ui,
+                            restore_clipboard: paste_plan.restore_clipboard,
+                            restore_delay: Duration::from_millis(paste_plan.restore_delay_ms),
+                            simulate_keys: paste_plan.simulate_keys,
                         },
                     )
                 })
                 .await
                 {
                     Ok(Ok(paste::PasteOutcome::Pasted)) => pasted = true,
-                    Ok(Ok(paste::PasteOutcome::CopiedFallback))
-                    | Ok(Err(_))
-                    | Err(_) => {
+                    Ok(Ok(paste::PasteOutcome::CopiedFallback)) | Ok(Err(_)) | Err(_) => {
                         paste_notice = Some(engine::format_paste_fallback(&settings.locale));
                     }
                 }
@@ -958,24 +904,30 @@ async fn complete_transcription(app: AppHandle, wav: Vec<u8>, duration_ms: u64, 
                 let _ = config::save_history(&state.paths, &history);
             }
             let _ = app.emit("whisperflow://history-updated", ());
-            emit_state(
+            let now = app.state::<AppState>().now_ms();
+            let _ = dispatch_event(
                 &app,
-                "done",
-                &result.text,
-                paste_notice,
-                duration_ms,
-                pasted,
+                Event::TranscriptionFinished {
+                    session,
+                    text: result.text,
+                    duration_ms,
+                    pasted,
+                    paste_notice,
+                    now_ms: now,
+                },
             );
-            collapse_island_if_needed(&app, IslandMode::Toast, true);
-            schedule_return_to_idle(&app, 1500);
         }
         Err(error) => {
-            if !session_is_current(&app, session) {
-                return;
-            }
-            emit_state(&app, "error", "", Some(error), duration_ms, false);
-            collapse_island_if_needed(&app, IslandMode::Toast, true);
-            schedule_return_to_idle(&app, 2600);
+            let now = app.state::<AppState>().now_ms();
+            let _ = dispatch_event(
+                &app,
+                Event::TranscriptionFailed {
+                    session,
+                    error,
+                    duration_ms,
+                    now_ms: now,
+                },
+            );
         }
     }
 }
@@ -984,56 +936,64 @@ fn toggle_engine(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let settings = lock(&app.state::<AppState>().settings).clone();
-        let managed = lock(&app.state::<AppState>().engine)
+        let managed_by_self = lock(&app.state::<AppState>().engine)
             .status(&settings.asr_mode, false)
             .managed_by_self;
-        if managed {
-            let handle = app.clone();
-            let result = tauri::async_runtime::spawn_blocking(move || {
-                let state = handle.state::<AppState>();
-                let child = lock(&state.engine).take_child();
-                if let Some(child) = child {
-                    engine::shutdown_child(child);
-                }
-                Ok::<(), String>(())
-            })
-            .await;
-            match result {
-                Ok(Ok(())) => emit_engine_status(&app).await,
-                Ok(Err(error)) => {
-                    eprintln!("whisper-flow engine stop failed: {error}");
-                    emit_engine_status(&app).await;
-                }
-                Err(error) => {
-                    eprintln!("whisper-flow engine toggle join failed: {error}");
-                    emit_engine_status(&app).await;
+        let health_ok = if managed_by_self {
+            true
+        } else {
+            engine::check_asr_health(&settings.asr_url()).await.ok
+        };
+        let ownership = EngineOwnership::classify(managed_by_self, health_ok);
+        match state_machine::decide_engine_toggle(ownership) {
+            EngineToggleAction::StopManagedChild => {
+                let handle = app.clone();
+                let result = tauri::async_runtime::spawn_blocking(move || {
+                    let state = handle.state::<AppState>();
+                    let child = lock(&state.engine).take_child();
+                    if let Some(child) = child {
+                        engine::shutdown_child(child);
+                    }
+                    Ok::<(), String>(())
+                })
+                .await;
+                match result {
+                    Ok(Ok(())) => emit_engine_status(&app).await,
+                    Ok(Err(error)) => {
+                        eprintln!("whisper-flow engine stop failed: {error}");
+                        emit_engine_status(&app).await;
+                    }
+                    Err(error) => {
+                        eprintln!("whisper-flow engine toggle join failed: {error}");
+                        emit_engine_status(&app).await;
+                    }
                 }
             }
-            return;
-        }
-        if engine::check_asr_health(&settings.asr_url()).await.ok {
-            emit_engine_status(&app).await;
-            return;
-        }
-        let handle = app.clone();
-        let result = tauri::async_runtime::spawn_blocking(move || {
-            let state = handle.state::<AppState>();
-            let settings = lock(&state.settings).clone();
-            let mut engine = lock(&state.engine);
-            engine.start(&settings)
-        })
-        .await;
-        match result {
-            Ok(Ok(_)) => {
+            EngineToggleAction::ReuseSharedHealthy => {
                 emit_engine_status(&app).await;
             }
-            Ok(Err(error)) => {
-                eprintln!("whisper-flow engine start failed: {error}");
-                emit_engine_status(&app).await;
-            }
-            Err(error) => {
-                eprintln!("whisper-flow engine toggle join failed: {error}");
-                emit_engine_status(&app).await;
+            EngineToggleAction::StartManagedChild => {
+                let handle = app.clone();
+                let result = tauri::async_runtime::spawn_blocking(move || {
+                    let state = handle.state::<AppState>();
+                    let settings = lock(&state.settings).clone();
+                    let mut engine = lock(&state.engine);
+                    engine.start(&settings)
+                })
+                .await;
+                match result {
+                    Ok(Ok(_)) => {
+                        emit_engine_status(&app).await;
+                    }
+                    Ok(Err(error)) => {
+                        eprintln!("whisper-flow engine start failed: {error}");
+                        emit_engine_status(&app).await;
+                    }
+                    Err(error) => {
+                        eprintln!("whisper-flow engine toggle join failed: {error}");
+                        emit_engine_status(&app).await;
+                    }
+                }
             }
         }
     });
@@ -1046,19 +1006,21 @@ fn register_hotkey(app: &AppHandle, hotkey: &str) -> Result<(), String> {
     let gs = app.global_shortcut();
     gs.unregister_all().map_err(|e| e.to_string())?;
     gs.on_shortcut(shortcut, |app, _shortcut, event| {
-        let mode = lock(&app.state::<AppState>().settings).trigger_mode.clone();
+        let trigger_mode =
+            TriggerMode::parse(&lock(&app.state::<AppState>().settings).trigger_mode);
+        let now = app.state::<AppState>().now_ms();
         match event.state {
             ShortcutState::Pressed => {
-                if mode == "push_to_talk" {
-                    start_recording(app, false);
-                } else {
-                    toggle_recording(app, false);
-                }
+                let _ = dispatch_event(
+                    app,
+                    Event::HotkeyPressed {
+                        trigger_mode,
+                        now_ms: now,
+                    },
+                );
             }
             ShortcutState::Released => {
-                if mode == "push_to_talk" {
-                    stop_and_transcribe(app);
-                }
+                let _ = dispatch_event(app, Event::HotkeyReleased { trigger_mode });
             }
         }
     })
@@ -1090,10 +1052,7 @@ fn build_tray_menu(app: &AppHandle, locale: &str) -> tauri::Result<Menu<Wry>> {
     let engine_item = MenuItem::with_id(app, "engine", engine_item, true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", quit, true, None::<&str>)?;
-    Menu::with_items(
-        app,
-        &[&dictation, &island, &engine_item, &separator, &quit],
-    )
+    Menu::with_items(app, &[&dictation, &island, &engine_item, &separator, &quit])
 }
 
 fn apply_tray_locale(app: &AppHandle, locale: &str) {
@@ -1163,8 +1122,8 @@ fn update_settings(
         let _ = app.emit(LOCALE_EVENT, settings.locale.clone());
     }
     if settings.island_dock != previous.island_dock {
-        let mode = lock(&state.island_ctrl).mode;
-        apply_island_mode(&app, mode, true);
+        let now = state.now_ms();
+        let _ = dispatch_event(&app, Event::DockChanged { now_ms: now });
     }
     Ok(settings)
 }
@@ -1329,10 +1288,7 @@ async fn check_kora_glossary(app: AppHandle) -> Result<String, String> {
     let (url, locale) = {
         let state = app.state::<AppState>();
         let settings = lock(&state.settings);
-        (
-            settings.kora_server_url.clone(),
-            settings.locale.clone(),
-        )
+        (settings.kora_server_url.clone(), settings.locale.clone())
     };
     match engine::fetch_kora_glossary(&url).await {
         Ok(text) => Ok(text),
@@ -1342,9 +1298,9 @@ async fn check_kora_glossary(app: AppHandle) -> Result<String, String> {
 
 #[tauri::command]
 async fn pick_folder(state: State<'_, AppState>) -> Result<Option<String>, String> {
-    state.dialog_open.store(true, Ordering::SeqCst);
-    let _guard = FlagGuard {
-        flag: &state.dialog_open,
+    let _ = lock(&state.sm).handle(Event::DialogOpenChanged { open: true });
+    let _guard = DialogGuard {
+        state: state.inner(),
     };
     let folder = rfd::AsyncFileDialog::new().pick_folder().await;
     Ok(folder.map(|handle| handle.path().to_string_lossy().into_owned()))
@@ -1390,10 +1346,9 @@ fn format_repaste_busy_error(locale: &str) -> String {
 
 #[tauri::command]
 fn get_island_layout(state: State<AppState>) -> IslandLayoutPayload {
-    IslandLayoutPayload {
-        mode: lock(&state.island_ctrl).mode,
-        dock: config::normalize_island_dock(&lock(&state.settings).island_dock),
-    }
+    let mode = lock(&state.sm).island_mode();
+    let dock = config::normalize_island_dock(&lock(&state.settings).island_dock);
+    IslandLayoutPayload { mode, dock }
 }
 
 #[tauri::command]
@@ -1402,14 +1357,9 @@ fn set_island_mode(
     mode: String,
     immediate: Option<bool>,
 ) -> Result<IslandLayoutPayload, String> {
-    let parsed = IslandMode::parse(&mode).ok_or_else(|| {
-        format_island_mode_error(&lock(&app.state::<AppState>().settings).locale)
-    })?;
-    Ok(apply_island_mode(
-        &app,
-        parsed,
-        immediate.unwrap_or(true),
-    ))
+    let parsed = IslandMode::parse(&mode)
+        .ok_or_else(|| format_island_mode_error(&lock(&app.state::<AppState>().settings).locale))?;
+    Ok(apply_island_mode(&app, parsed, immediate.unwrap_or(true)))
 }
 
 #[tauri::command]
@@ -1457,49 +1407,63 @@ fn snap_island_dock(app: AppHandle, dock: Option<String>) -> Result<IslandLayout
             .map_err(|_| format_island_save_error(&locale))?;
         *settings = synced;
     }
-    let mode = lock(&app.state::<AppState>().island_ctrl).mode;
-    Ok(apply_island_mode(&app, mode, true))
+    let now = app.state::<AppState>().now_ms();
+    let _ = dispatch_event(&app, Event::DockChanged { now_ms: now });
+    let state = app.state::<AppState>();
+    let mode = lock(&state.sm).island_mode();
+    let dock = config::normalize_island_dock(&lock(&state.settings).island_dock);
+    Ok(IslandLayoutPayload { mode, dock })
 }
 
 #[tauri::command]
 async fn repaste_history_text(app: AppHandle, text: String) -> Result<bool, String> {
-    if text.trim().is_empty() {
+    let now = app.state::<AppState>().now_ms();
+    let effects = dispatch_event(
+        &app,
+        Event::BeginRepaste {
+            text_empty: text.trim().is_empty(),
+            now_ms: now,
+        },
+    );
+    let mut yield_step = None;
+    for effect in effects {
+        match effect {
+            Effect::RepasteSkippedEmpty => return Ok(false),
+            Effect::RepasteRejectedBusy => {
+                let locale = lock(&app.state::<AppState>().settings).locale.clone();
+                return Err(format_repaste_busy_error(&locale));
+            }
+            Effect::WaitRepasteFocusYield { gen, delay_ms } => {
+                yield_step = Some((gen, delay_ms));
+            }
+            _ => {}
+        }
+    }
+    let Some((gen, delay_ms)) = yield_step else {
         return Ok(false);
-    }
+    };
+    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    let after_yield = dispatch_event(&app, Event::RepasteFocusYieldElapsed { gen });
+    if after_yield
+        .iter()
+        .any(|effect| matches!(effect, Effect::RepasteAbortedBusy))
     {
-        let state = app.state::<AppState>();
-        let phase = lock(&state.snapshot).state.clone();
-        if !can_repaste_in_phase(&phase) {
-            let locale = lock(&state.settings).locale.clone();
-            return Err(format_repaste_busy_error(&locale));
-        }
+        let locale = lock(&app.state::<AppState>().settings).locale.clone();
+        return Err(format_repaste_busy_error(&locale));
     }
-    apply_island_mode(&app, IslandMode::Idle, true);
-    tokio::time::sleep(Duration::from_millis(120)).await;
-    {
-        let state = app.state::<AppState>();
-        let phase = lock(&state.snapshot).state.clone();
-        if !can_repaste_in_phase(&phase) {
-            let locale = lock(&state.settings).locale.clone();
-            return Err(format_repaste_busy_error(&locale));
-        }
-    }
-    let (restore, restore_ms) = {
+    let paste_plan = {
         let state = app.state::<AppState>();
         let settings = lock(&state.settings);
-        (
-            settings.restore_clipboard,
-            settings.clipboard_restore_ms.clamp(50, 2_000),
-        )
+        state_machine::plan_repaste(settings.restore_clipboard, settings.clipboard_restore_ms)
     };
     let paste_text = text.clone();
     let pasted = match tauri::async_runtime::spawn_blocking(move || {
         paste::paste_text_at_cursor(
             &paste_text,
             paste::PasteOptions {
-                restore_clipboard: restore,
-                restore_delay: Duration::from_millis(restore_ms),
-                simulate_keys: true,
+                restore_clipboard: paste_plan.restore_clipboard,
+                restore_delay: Duration::from_millis(paste_plan.restore_delay_ms),
+                simulate_keys: paste_plan.simulate_keys,
             },
         )
     })
@@ -1508,18 +1472,23 @@ async fn repaste_history_text(app: AppHandle, text: String) -> Result<bool, Stri
         Ok(Ok(paste::PasteOutcome::Pasted)) => true,
         Ok(Ok(paste::PasteOutcome::CopiedFallback)) | Ok(Err(_)) | Err(_) => false,
     };
-    let phase = lock(&app.state::<AppState>().snapshot).state.clone();
-    if phase != "recording" && phase != "transcribing" {
-        let locale = lock(&app.state::<AppState>().settings).locale.clone();
-        let notice = if pasted {
-            None
-        } else {
-            Some(engine::format_paste_fallback(&locale))
-        };
-        emit_state(&app, "done", &text, notice, 0, pasted);
-        collapse_island_if_needed(&app, IslandMode::Toast, true);
-        schedule_return_to_idle(&app, 1500);
-    }
+    let locale = lock(&app.state::<AppState>().settings).locale.clone();
+    let notice = if pasted {
+        None
+    } else {
+        Some(engine::format_paste_fallback(&locale))
+    };
+    let now = app.state::<AppState>().now_ms();
+    let _ = dispatch_event(
+        &app,
+        Event::RepasteCompleted {
+            gen,
+            text,
+            pasted,
+            notice,
+            now_ms: now,
+        },
+    );
     Ok(pasted)
 }
 
@@ -1540,17 +1509,16 @@ async fn enroll_speaker_profile(
     duration_secs: Option<u64>,
 ) -> Result<engine::SpeakerProfile, String> {
     let locale = lock(&app.state::<AppState>().settings).locale.clone();
-    {
-        let state = app.state::<AppState>();
-        let snap = lock(&state.snapshot);
-        if let Err(recording) = try_begin_enrollment(&snap, &state.enrolling_speaker) {
-            return Err(format_enroll_busy(&locale, recording));
+    let effects = dispatch_event(&app, Event::BeginSpeakerEnrollment);
+    for effect in effects {
+        if let Effect::EnrollmentRejected(reason) = effect {
+            return Err(format_enroll_busy(
+                &locale,
+                reason == EnrollmentBusyReason::DictationActive,
+            ));
         }
     }
-    let enroll_state = app.state::<AppState>();
-    let _guard = FlagGuard {
-        flag: &enroll_state.enrolling_speaker,
-    };
+    let _guard = EnrollmentGuard { app: app.clone() };
     if !engine::is_valid_enroll_speaker_name(&name) {
         return Err(engine::format_speaker_name_error(&locale));
     }
@@ -1581,9 +1549,12 @@ async fn enroll_speaker_profile(
     tokio::time::sleep(Duration::from_secs(duration)).await;
     let encoded = tauri::async_runtime::spawn_blocking(move || recorder.stop_and_encode_wav())
         .await
-        .map_err(|error| audio::format_audio_user_error(&format!("encode join: {error}"), &locale))?;
+        .map_err(|error| {
+            audio::format_audio_user_error(&format!("encode join: {error}"), &locale)
+        })?;
     let (wav, _) = encoded.map_err(|error| error.to_user_message(&locale))?;
-    let profile = engine::enroll_speaker_wav(&settings.asr_url(), name.trim(), wav, &locale).await?;
+    let profile =
+        engine::enroll_speaker_wav(&settings.asr_url(), name.trim(), wav, &locale).await?;
     {
         let state = app.state::<AppState>();
         let mut current = lock(&state.settings);
@@ -1687,19 +1658,16 @@ async fn switch_voice_model(
 ) -> Result<engine::HealthStatus, String> {
     let mut settings = lock(&app.state::<AppState>().settings).clone();
     let url = settings.asr_url();
+    let mode = AsrMode::parse(&settings.asr_mode);
     let need_managed_restart = {
         let gate = app.state::<EngineStartGate>();
         let _guard = gate.0.lock().await;
         let healthy = engine::check_asr_health(&url).await.ok;
-        if !healthy {
-            if settings.asr_mode != "managed" {
-                persist_model_path(&app, &model_path)?;
-                return Err(engine::format_transcribe_connect_error(
-                    &settings.locale,
-                    &url,
-                ));
-            }
-            true
+        let managed_by_self = lock(&app.state::<AppState>().engine)
+            .status(&settings.asr_mode, healthy)
+            .managed_by_self;
+        let (probe, switched_health) = if !healthy {
+            (SwitchProbe::Unhealthy, None)
         } else {
             match engine::switch_model_in_place(
                 &url,
@@ -1709,21 +1677,36 @@ async fn switch_voice_model(
             )
             .await?
             {
-                engine::SwitchOutcome::Switched(health) => {
-                    persist_model_path(&app, &model_path)?;
-                    lock(&app.state::<AppState>().engine).set_model_path(model_path);
-                    drop(_guard);
-                    emit_engine_status(&app).await;
-                    return Ok(health);
-                }
-                engine::SwitchOutcome::Unsupported => {
-                    if settings.asr_mode != "managed" {
-                        return Err(if engine::is_english_locale(&settings.locale) {
-                            "This voice engine does not support in-place model switching.".into()
-                        } else {
-                            "当前语音引擎不支持原地切换模型".into()
-                        });
-                    }
+                engine::SwitchOutcome::Switched(health) => (SwitchProbe::Switched, Some(health)),
+                engine::SwitchOutcome::Unsupported => (SwitchProbe::Unsupported, None),
+            }
+        };
+        match state_machine::decide_model_switch(mode, probe, managed_by_self) {
+            SwitchAction::CompleteInPlaceSwitch => {
+                persist_model_path(&app, &model_path)?;
+                lock(&app.state::<AppState>().engine).set_model_path(model_path);
+                drop(_guard);
+                emit_engine_status(&app).await;
+                return Ok(switched_health.unwrap_or(engine::check_asr_health(&url).await));
+            }
+            SwitchAction::FailExternalUnreachablePersistPath => {
+                persist_model_path(&app, &model_path)?;
+                return Err(engine::format_transcribe_connect_error(
+                    &settings.locale,
+                    &url,
+                ));
+            }
+            SwitchAction::FailUnsupported => {
+                return Err(if engine::is_english_locale(&settings.locale) {
+                    "This voice engine does not support in-place model switching.".into()
+                } else {
+                    "当前语音引擎不支持原地切换模型".into()
+                });
+            }
+            SwitchAction::RestartManaged {
+                shutdown_managed_child,
+            } => {
+                if shutdown_managed_child {
                     let handle = app.clone();
                     let _ = tauri::async_runtime::spawn_blocking(move || {
                         let state = handle.state::<AppState>();
@@ -1733,8 +1716,8 @@ async fn switch_voice_model(
                         }
                     })
                     .await;
-                    true
                 }
+                true
             }
         }
     };
@@ -1783,46 +1766,19 @@ fn intercept_island_events(window: &Window, event: &WindowEvent) {
     if window.label() != ISLAND_WINDOW_LABEL {
         return;
     }
+    let app = window.app_handle();
     match event {
         WindowEvent::CloseRequested { api, .. } => {
             api.prevent_close();
-            apply_island_mode(window.app_handle(), IslandMode::Idle, true);
+            let now = app.state::<AppState>().now_ms();
+            let _ = dispatch_event(app, Event::WindowCloseRequested { now_ms: now });
         }
         WindowEvent::Focused(false) => {
-            let app = window.app_handle();
-            let should_collapse = {
-                let state = app.state::<AppState>();
-                let ctrl = lock(&state.island_ctrl);
-                let busy = state.dialog_open.load(Ordering::SeqCst)
-                    || state.enrolling_speaker.load(Ordering::SeqCst);
-                ctrl.should_collapse_on_blur(busy, Instant::now())
-            };
-            if should_collapse {
-                apply_island_mode(app, IslandMode::Idle, false);
-            }
+            let now = app.state::<AppState>().now_ms();
+            let _ = dispatch_event(app, Event::WindowBlur { now_ms: now });
         }
         WindowEvent::Moved(_) => {
-            let app = window.app_handle();
-            let state = app.state::<AppState>();
-            if state.island_placing.load(Ordering::SeqCst) {
-                return;
-            }
-            if lock(&state.island_ctrl).mode != IslandMode::Idle {
-                return;
-            }
-            let gen = state.drag_snap_gen.fetch_add(1, Ordering::SeqCst) + 1;
-            let app_snap = app.clone();
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(DRAG_SNAP_DEBOUNCE).await;
-                let state = app_snap.state::<AppState>();
-                if state.drag_snap_gen.load(Ordering::SeqCst) != gen {
-                    return;
-                }
-                if lock(&state.island_ctrl).mode != IslandMode::Idle {
-                    return;
-                }
-                let _ = snap_island_dock(app_snap.clone(), None);
-            });
+            let _ = dispatch_event(app, Event::WindowMoved);
         }
         _ => {}
     }
@@ -1888,12 +1844,21 @@ pub fn run() {
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
             if let Some(state) = app_handle.try_state::<AppState>() {
-                state.transcribe_gen.fetch_add(1, Ordering::SeqCst);
-                state.pending_stop.store(true, Ordering::SeqCst);
-                let _ = lock(&state.recorder).take();
-                let child = lock(&state.engine).take_child();
-                if let Some(child) = child {
-                    engine::shutdown_child(child);
+                let recorder_to_drop = {
+                    let mut sm = lock(&state.sm);
+                    let _ = sm.handle(Event::AppExit);
+                    *lock(&state.started_at) = None;
+                    lock(&state.recorder).take()
+                };
+                drop(recorder_to_drop);
+                let mode = lock(&state.settings).asr_mode.clone();
+                let managed_by_self = lock(&state.engine).status(&mode, false).managed_by_self;
+                let ownership = EngineOwnership::classify(managed_by_self, false);
+                if state_machine::should_shutdown_on_exit(ownership) {
+                    let child = lock(&state.engine).take_child();
+                    if let Some(child) = child {
+                        engine::shutdown_child(child);
+                    }
                 }
             }
         }
@@ -1906,9 +1871,21 @@ mod tests {
 
     #[test]
     fn cancelled_session_does_not_surface_stale_mic_error() {
-        assert!(should_surface_session_event(3, 3));
-        assert!(!should_surface_session_event(4, 3));
-        assert!(!should_surface_session_event(1, 0));
+        let mut sm = AppStateMachine::new();
+        let _ = sm.handle(Event::StartRecording {
+            from_ui: false,
+            now_ms: 10,
+        });
+        let session = sm.transcribe_gen();
+        let _ = sm.handle(Event::CancelRecording { now_ms: 20 });
+        assert!(!sm.is_session_current(session));
+        let effects = sm.handle(Event::MicStreamError {
+            session,
+            error: "stale".into(),
+            now_ms: 30,
+        });
+        assert!(effects.is_empty());
+        assert_eq!(sm.phase(), DictationPhase::Idle);
     }
 
     #[test]
@@ -1974,50 +1951,101 @@ mod tests {
     #[test]
     fn choose_dock_from_position_uses_work_area_midline() {
         assert_eq!(choose_dock_from_position(6.0, 56.0, 0.0, 1080.0), "top");
-        assert_eq!(choose_dock_from_position(1018.0, 56.0, 0.0, 1080.0), "bottom");
-        assert_eq!(choose_dock_from_position(500.0, 80.0, 0.0, 1080.0), "bottom");
+        assert_eq!(
+            choose_dock_from_position(1018.0, 56.0, 0.0, 1080.0),
+            "bottom"
+        );
+        assert_eq!(
+            choose_dock_from_position(500.0, 80.0, 0.0, 1080.0),
+            "bottom"
+        );
         assert_eq!(choose_dock_from_position(40.0, 56.0, 40.0, 800.0), "top");
     }
 
     #[test]
     fn island_controller_tracks_transitions_and_blur_grace() {
-        let t0 = Instant::now();
-        let mut ctrl = IslandController::default();
-        assert!(!ctrl.transition(IslandMode::Expanded, t0));
-        assert_eq!(ctrl.mode, IslandMode::Expanded);
-        assert!(!ctrl.should_collapse_on_blur(false, t0 + Duration::from_millis(100)));
-        assert!(!ctrl.should_collapse_on_blur(true, t0 + Duration::from_secs(1)));
-        assert!(ctrl.should_collapse_on_blur(false, t0 + Duration::from_millis(300)));
-        assert!(ctrl.transition(IslandMode::Idle, t0 + Duration::from_secs(1)));
-        assert_eq!(ctrl.mode, IslandMode::Idle);
-        assert!(ctrl.expanded_at.is_none());
-        assert!(!ctrl.should_collapse_on_blur(false, t0 + Duration::from_secs(2)));
+        let mut sm = AppStateMachine::new();
+        let _ = sm.handle(Event::SetIslandMode {
+            target: IslandMode::Expanded,
+            immediate_shrink: true,
+            now_ms: 1000,
+        });
+        assert_eq!(sm.island_mode(), IslandMode::Expanded);
+        assert!(sm.handle(Event::WindowBlur { now_ms: 1100 }).is_empty());
+        let _ = sm.handle(Event::DialogOpenChanged { open: true });
+        assert!(sm.handle(Event::WindowBlur { now_ms: 2000 }).is_empty());
+        let _ = sm.handle(Event::DialogOpenChanged { open: false });
+        let blur_effects = sm.handle(Event::WindowBlur { now_ms: 1300 });
+        assert!(!blur_effects.is_empty());
+        assert_eq!(sm.island_mode(), IslandMode::Idle);
+        assert!(sm.handle(Event::WindowBlur { now_ms: 3000 }).is_empty());
     }
 
     #[test]
     fn recording_and_speaker_enrollment_are_mutually_exclusive() {
-        let mut snap = StateSnapshot::idle();
-        let enrolling = AtomicBool::new(false);
-        assert!(try_begin_enrollment(&snap, &enrolling).is_ok());
-        assert!(enrolling.load(Ordering::SeqCst));
-        assert!(!try_begin_recording(&mut snap, &enrolling));
-        assert_eq!(snap.state, "idle");
-        assert_eq!(try_begin_enrollment(&snap, &enrolling), Err(false));
+        let mut sm = AppStateMachine::new();
+        assert_eq!(
+            sm.handle(Event::BeginSpeakerEnrollment),
+            vec![Effect::EnrollmentStarted]
+        );
+        assert!(sm.is_enrolling_speaker());
+        assert!(sm
+            .handle(Event::StartRecording {
+                from_ui: false,
+                now_ms: 100,
+            })
+            .is_empty());
+        assert_eq!(sm.phase(), DictationPhase::Idle);
+        assert_eq!(
+            sm.handle(Event::BeginSpeakerEnrollment),
+            vec![Effect::EnrollmentRejected(
+                EnrollmentBusyReason::AlreadyEnrolling
+            )]
+        );
 
-        enrolling.store(false, Ordering::SeqCst);
-        assert!(try_begin_recording(&mut snap, &enrolling));
-        assert_eq!(snap.state, "recording");
-        assert_eq!(try_begin_enrollment(&snap, &enrolling), Err(true));
-        assert!(!enrolling.load(Ordering::SeqCst));
-        assert!(!try_begin_recording(&mut snap, &enrolling));
+        let _ = sm.handle(Event::FinishSpeakerEnrollment);
+        assert!(!sm
+            .handle(Event::StartRecording {
+                from_ui: false,
+                now_ms: 200,
+            })
+            .is_empty());
+        assert_eq!(sm.phase(), DictationPhase::Recording);
+        assert_eq!(
+            sm.handle(Event::BeginSpeakerEnrollment),
+            vec![Effect::EnrollmentRejected(
+                EnrollmentBusyReason::DictationActive
+            )]
+        );
+        assert!(!sm.is_enrolling_speaker());
+        assert!(sm
+            .handle(Event::StartRecording {
+                from_ui: false,
+                now_ms: 300,
+            })
+            .is_empty());
     }
 
     #[test]
     fn repaste_is_blocked_during_active_dictation() {
-        assert!(can_repaste_in_phase("idle"));
-        assert!(can_repaste_in_phase("done"));
-        assert!(can_repaste_in_phase("error"));
-        assert!(!can_repaste_in_phase("recording"));
-        assert!(!can_repaste_in_phase("transcribing"));
+        let mut sm = AppStateMachine::new();
+        assert!(sm
+            .handle(Event::BeginRepaste {
+                text_empty: false,
+                now_ms: 100,
+            })
+            .iter()
+            .any(|e| matches!(e, Effect::WaitRepasteFocusYield { .. })));
+        let _ = sm.handle(Event::StartRecording {
+            from_ui: false,
+            now_ms: 150,
+        });
+        assert_eq!(
+            sm.handle(Event::BeginRepaste {
+                text_empty: false,
+                now_ms: 160,
+            }),
+            vec![Effect::RepasteRejectedBusy]
+        );
     }
 }
