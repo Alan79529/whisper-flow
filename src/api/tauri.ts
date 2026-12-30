@@ -11,6 +11,7 @@ import {
   IDLE_SNAPSHOT,
   type AppSettings,
   type DiscoverResult,
+  type DoctorReport,
   type DownloadProgress,
   type EngineStatus,
   type GpuInfo,
@@ -210,6 +211,12 @@ export async function enrollSpeakerProfile(
 
 export async function deleteSpeakerProfile(name: string): Promise<void> {
   await invoke("delete_speaker_profile", { name });
+}
+
+export async function runDoctor(skipSha256?: boolean): Promise<DoctorReport> {
+  return invoke<DoctorReport>("run_doctor", {
+    skip_sha256: skipSha256 ?? false,
+  });
 }
 
 async function subscribe<T>(

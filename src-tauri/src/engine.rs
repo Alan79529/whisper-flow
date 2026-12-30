@@ -25,7 +25,7 @@ const PROXY_ENV_KEYS: &[&str] = &[
     "no_proxy",
     "ftp_proxy",
 ];
-const EXTRA_MODEL_ROOTS: &[&str] = &[r"D:\hf_cache\exported"];
+pub const EXTRA_MODEL_ROOTS: &[&str] = &[r"D:\hf_cache\exported"];
 
 #[derive(Debug, Clone)]
 pub struct LaunchPlan {

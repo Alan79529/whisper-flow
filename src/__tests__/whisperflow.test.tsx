@@ -691,7 +691,7 @@ describe("WhisperFlow Apple HIG Dynamic Island", () => {
 
     expect(await screen.findByText("00:04")).toBeInTheDocument();
     act(() => {
-      vi.advanceTimersByTime(1000);
+      vi.advanceTimersByTime(1250);
     });
     expect(screen.getByText("00:05")).toBeInTheDocument();
 
@@ -975,5 +975,89 @@ describe("WhisperFlow Apple HIG Dynamic Island", () => {
 
     expect(screen.getByTestId("whisperflow-island")).toHaveAttribute("data-mode", "expanded");
     expect(screen.getByTestId("island-expanded-drawer")).toBeInTheDocument();
+  });
+
+  it("runs local diagnostics from folded Settings drawer, renders statuses, and copies sanitized report", async () => {
+    const user = userEvent.setup();
+    createHarness({ engineRunning: true, healthOk: true, islandMode: "expanded" });
+    const baseImpl = invokeMock.getMockImplementation();
+    invokeMock.mockImplementation(async (cmd: string, args?: object) => {
+      if (cmd === "run_doctor") {
+        return {
+          version: "0.2.0",
+          locale: "zh-CN",
+          generated_at: "2026-12-30T00:00:00Z",
+          overall: "fail",
+          pass_count: 4,
+          warn_count: 1,
+          fail_count: 1,
+          checks: [
+            {
+              id: "microphone",
+              status: "pass",
+              title: "麦克风输入设备",
+              summary: "已就绪：USB Mic（48000 Hz，1 声道）",
+              hint: null,
+            },
+            {
+              id: "proxy_port",
+              status: "warn",
+              title: "端口与代理隔离",
+              summary: "目标地址 http://127.0.0.1:18000；检测到代理（HTTP_PROXY=http://***@127.0.0.1:7897）",
+              hint: "建议配置 NO_PROXY=127.0.0.1,localhost",
+            },
+            {
+              id: "model_integrity",
+              status: "fail",
+              title: "本地模型与校验",
+              summary: "模型 v6-large-v3-pro SHA256 校验失败：model.bin",
+              hint: "请在「模型与语音」重新下载该模型",
+            },
+          ],
+        };
+      }
+      return baseImpl?.(cmd, args as never);
+    });
+
+    render(<App />);
+    await user.click(await screen.findByRole("tab", { name: "设置" }));
+    await user.click(screen.getByText("本地自检诊断"));
+    await user.click(screen.getByRole("button", { name: "一键自检" }));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("run_doctor", {
+        skip_sha256: false,
+      });
+    });
+
+    const list = await screen.findByTestId("doctor-results-list");
+    expect(within(list).getByText("正常")).toBeInTheDocument();
+    expect(within(list).getByText("提醒")).toBeInTheDocument();
+    expect(within(list).getByText("异常")).toBeInTheDocument();
+    expect(within(list).getByText(/SHA256 校验失败/)).toBeInTheDocument();
+    expect(within(list).getByText(/重新下载该模型/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "复制诊断报告" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "copy_to_clipboard",
+        expect.objectContaining({
+          text: expect.stringContaining("http://***@127.0.0.1:7897"),
+        }),
+      );
+    });
+    expect(screen.getByRole("button", { name: "已复制报告 ✓" })).toBeInTheDocument();
+
+    // Verify diagnostics failure shows localized fallback (never raw error) and clears stale results.
+    invokeMock.mockImplementation(async (cmd: string, args?: object) => {
+      if (cmd === "run_doctor") {
+        throw new Error("raw internal panic stack trace");
+      }
+      return baseImpl?.(cmd, args as never);
+    });
+    await user.click(screen.getByRole("button", { name: "一键自检" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("本地自检执行失败");
+    expect(screen.getByRole("alert")).not.toHaveTextContent("raw internal panic");
+    expect(screen.queryByTestId("doctor-results-list")).not.toBeInTheDocument();
   });
 });

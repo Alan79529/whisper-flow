@@ -1,23 +1,40 @@
-import { ChevronRight, FolderOpen, Link2 } from "lucide-react";
+import { ChevronRight, Copy, FolderOpen, Link2, Stethoscope } from "lucide-react";
 import { useEffect, useState } from "react";
 import {
   checkAsrHealth,
   checkKoraGlossary,
+  copyToClipboard,
   getSettings,
   pickFolder,
+  runDoctor,
   snapIslandDock,
   switchVoiceModel,
   syncKoraAsrEndpoint,
 } from "../../api/tauri";
-import { t, type Locale, type MessageKey } from "../../i18n";
+import { normalizeLocale, t, type Locale, type MessageKey } from "../../i18n";
 import { invokeErrorMessage } from "../../lib/format";
 import {
   HOTKEY_PRESETS,
   type AppSettings,
   type Banner,
+  type DoctorReport,
   type EngineStatus,
   type HealthStatus,
 } from "../../types";
+
+function formatDoctorClipboardReport(report: DoctorReport): string {
+  const reportLocale = normalizeLocale(report.locale);
+  const isEn = reportLocale === "en";
+  const header = isEn
+    ? `WhisperFlow Doctor v${report.version} (${report.generated_at})\nSummary: ${report.pass_count} pass, ${report.warn_count} warn, ${report.fail_count} fail`
+    : `WhisperFlow 本地自检报告 v${report.version} (${report.generated_at})\n汇总：${report.pass_count} 项通过，${report.warn_count} 项提醒，${report.fail_count} 项异常`;
+  const lines = report.checks.map((check) => {
+    const tag = check.status.toUpperCase();
+    const base = `[${tag}] ${check.title}: ${check.summary}`;
+    return check.hint ? `${base}\n  ${isEn ? "Hint: " : "建议："}${check.hint}` : base;
+  });
+  return [header, ...lines].join("\n");
+}
 
 function ToggleRow({
   label,
@@ -80,6 +97,9 @@ export function IslandSettingsPanel({
   const [hotkeyDraft, setHotkeyDraft] = useState(settings.hotkey);
   const [externalUrl, setExternalUrl] = useState(settings.asr_server_url);
   const [glossary, setGlossary] = useState("");
+  const [doctorReport, setDoctorReport] = useState<DoctorReport | null>(null);
+  const [doctorRunning, setDoctorRunning] = useState(false);
+  const [doctorCopied, setDoctorCopied] = useState(false);
 
   useEffect(() => {
     setHotkeyDraft(settings.hotkey);
@@ -447,6 +467,112 @@ export function IslandSettingsPanel({
               {engine.logs.length > 0 ? engine.logs.join("\n") : tx("logsEmpty")}
             </pre>
           </details>
+        </div>
+      </details>
+
+      {/* 5. Folded Local Diagnostics */}
+      <details className="wf-card group rounded-2xl">
+        <summary className="flex cursor-pointer list-none items-center justify-between px-3 py-2.5 text-[12px] font-medium text-white/85">
+          <span className="inline-flex items-center gap-1.5">
+            <Stethoscope className="size-3.5 text-white/55" />
+            {tx("settingsDiagnosticsSection")}
+          </span>
+          <ChevronRight className="size-3.5 text-white/45 transition-transform group-open:rotate-90" />
+        </summary>
+        <div className="flex flex-col gap-2 border-t border-white/[0.07] px-3 pb-3 pt-2.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              disabled={doctorRunning}
+              className="rounded-lg bg-indigo-500 px-2.5 py-1 text-[11px] font-semibold text-white transition hover:bg-indigo-400 disabled:opacity-55"
+              onClick={async () => {
+                setDoctorRunning(true);
+                setDoctorCopied(false);
+                try {
+                  const report = await runDoctor(false);
+                  setDoctorReport(report);
+                  onBanner(null);
+                } catch {
+                  setDoctorReport(null);
+                  onBanner({
+                    kind: "error",
+                    text: tx("diagnosticsFailed"),
+                  });
+                } finally {
+                  setDoctorRunning(false);
+                }
+              }}
+            >
+              {doctorRunning ? tx("runningDiagnostics") : tx("runDiagnostics")}
+            </button>
+            {doctorReport ? (
+              <button
+                type="button"
+                disabled={doctorRunning}
+                className="inline-flex items-center gap-1 rounded-lg bg-white/10 px-2.5 py-1 text-[11px] font-medium text-white/85 hover:bg-white/16 disabled:opacity-55"
+                onClick={async () => {
+                  try {
+                    await copyToClipboard(formatDoctorClipboardReport(doctorReport));
+                    setDoctorCopied(true);
+                  } catch {
+                    onBanner({
+                      kind: "error",
+                      text: tx("actionFailed"),
+                    });
+                  }
+                }}
+              >
+                <Copy className="size-3" />
+                {doctorCopied ? tx("copiedDiagnosticReport") : tx("copyDiagnosticReport")}
+              </button>
+            ) : null}
+          </div>
+
+          {doctorReport ? (
+            <ul className="flex flex-col gap-1.5" data-testid="doctor-results-list">
+              {doctorReport.checks.map((check) => {
+                const badgeClass =
+                  check.status === "pass"
+                    ? "bg-emerald-500/20 text-emerald-300"
+                    : check.status === "warn"
+                      ? "bg-amber-500/20 text-amber-300"
+                      : "bg-rose-500/20 text-rose-300";
+                const statusLabel =
+                  check.status === "pass"
+                    ? tx("diagPass")
+                    : check.status === "warn"
+                      ? tx("diagWarn")
+                      : tx("diagFail");
+                return (
+                  <li
+                    key={check.id}
+                    className="rounded-xl bg-black/30 px-2.5 py-2 ring-1 ring-white/[0.06]"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-medium text-white/88">{check.title}</span>
+                      <span
+                        className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${badgeClass}`}
+                      >
+                        {statusLabel}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-[10.5px] leading-relaxed text-white/65">
+                      {check.summary}
+                    </p>
+                    {check.hint ? (
+                      <p className="mt-0.5 text-[10px] leading-relaxed text-amber-200/75">
+                        {check.hint}
+                      </p>
+                    ) : null}
+                  </li>
+                );
+              })}
+            </ul>
+          ) : (
+            <p className="text-[10.5px] leading-relaxed text-white/45">
+              {tx("diagnosticsIdleHint")}
+            </p>
+          )}
         </div>
       </details>
     </div>
