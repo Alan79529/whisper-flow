@@ -26,7 +26,10 @@
   "uninstaller": {
     "script": [
       "$uninst = Join-Path $dir 'uninstall.exe'",
-      "if (Test-Path $uninst) { Start-Process -FilePath $uninst -ArgumentList '/S' -Wait | Out-Null }"
+      "if (Test-Path $uninst) {",
+      "  $uProc = Start-Process -FilePath $uninst -ArgumentList '/S' -Wait -PassThru",
+      "  if ($uProc.ExitCode -ne 0) { throw \"WhisperFlow uninstaller exited with code $($uProc.ExitCode)\" }",
+      "}"
     ]
   },
   "bin": [

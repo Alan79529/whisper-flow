@@ -115,7 +115,7 @@ WhisperFlow 将原生桌面交互与本地 GPU 推理清晰解耦为四层（`#!
 
 ## 30 秒极速上手
 
-1. **安装**：从 [GitHub Releases](https://github.com/Alan79529/whisper-flow/releases) 下载 `WhisperFlow_0.2.0_x64-setup.exe`（附带 `SHA256SUMS.txt` 校验），或在正式发布并同步 `bucket/whisper-flow.json` 校验值后（每次 Release 亦附带已填充真实哈希的 `whisper-flow.json`）通过 [Scoop](https://scoop.sh) 安装：
+1. **安装**：从 [GitHub Releases](https://github.com/Alan79529/whisper-flow/releases) 下载 `WhisperFlow_0.2.0_x64-setup.exe`（附带 `SHA256SUMS.txt` 校验）。发布 `v*` 标签后，`release.yml` 会自动把真实校验值同步到 `bucket/whisper-flow.json`，随后可通过 [Scoop](https://scoop.sh) 安装：
    ```powershell
    scoop bucket add whisper-flow https://github.com/Alan79529/whisper-flow
    scoop install whisper-flow/whisper-flow
@@ -189,8 +189,9 @@ cargo build --release --manifest-path src-tauri/Cargo.toml --bin whisper-flow-do
 src-tauri\target\release\whisper-flow-doctor.exe --json --skip-sha256
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/smoke-release.ps1 -StageFromTarget
 
-# 7. 发布后根据 SHA256SUMS.txt 同步更新 Scoop 清单校验值
-pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/update-scoop-manifest.ps1 -Version 0.2.0 -ChecksumsPath release-artifacts/SHA256SUMS.txt
+# 7. 从已发布的 GitHub Release 下载 SHA256SUMS.txt 后同步 Scoop 清单校验值
+gh release download v0.2.0 -p SHA256SUMS.txt
+pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/update-scoop-manifest.ps1 -Version 0.2.0 -ChecksumsPath SHA256SUMS.txt
 ```
 
 ### 本地持久化目录

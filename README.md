@@ -118,7 +118,7 @@ WhisperFlow probes your local GPU VRAM automatically and supports **three zero-l
 
 ## Start in 30 Seconds
 
-1. **Install**: Download and run `WhisperFlow_0.2.0_x64-setup.exe` from [GitHub Releases](https://github.com/Alan79529/whisper-flow/releases) (verified via `SHA256SUMS.txt`), install via [Scoop](https://scoop.sh) after a release publishes real checksums into `bucket/whisper-flow.json` (each GitHub Release also attaches a ready-to-sync `whisper-flow.json` manifest):
+1. **Install**: Download and run `WhisperFlow_0.2.0_x64-setup.exe` from [GitHub Releases](https://github.com/Alan79529/whisper-flow/releases) (verified via `SHA256SUMS.txt`). After a `v*` tag release is published, `release.yml` automatically syncs real checksums into `bucket/whisper-flow.json`, so you can also install via [Scoop](https://scoop.sh):
    ```powershell
    scoop bucket add whisper-flow https://github.com/Alan79529/whisper-flow
    scoop install whisper-flow/whisper-flow
@@ -192,8 +192,9 @@ cargo build --release --manifest-path src-tauri/Cargo.toml --bin whisper-flow-do
 src-tauri\target\release\whisper-flow-doctor.exe --json --skip-sha256
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/smoke-release.ps1 -StageFromTarget
 
-# 7. Sync Scoop manifest hashes from published SHA256SUMS.txt (after release)
-pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/update-scoop-manifest.ps1 -Version 0.2.0 -ChecksumsPath release-artifacts/SHA256SUMS.txt
+# 7. Sync Scoop manifest hashes from the published GitHub Release SHA256SUMS.txt
+gh release download v0.2.0 -p SHA256SUMS.txt
+pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/update-scoop-manifest.ps1 -Version 0.2.0 -ChecksumsPath SHA256SUMS.txt
 ```
 
 ### Local Storage Paths
