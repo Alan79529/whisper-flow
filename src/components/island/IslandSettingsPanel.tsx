@@ -11,7 +11,7 @@ import {
   switchVoiceModel,
   syncKoraAsrEndpoint,
 } from "../../api/tauri";
-import { t, type Locale, type MessageKey } from "../../i18n";
+import { normalizeLocale, t, type Locale, type MessageKey } from "../../i18n";
 import { invokeErrorMessage } from "../../lib/format";
 import {
   HOTKEY_PRESETS,
@@ -22,8 +22,9 @@ import {
   type HealthStatus,
 } from "../../types";
 
-function formatDoctorClipboardReport(report: DoctorReport, locale: Locale): string {
-  const isEn = locale === "en";
+function formatDoctorClipboardReport(report: DoctorReport): string {
+  const reportLocale = normalizeLocale(report.locale);
+  const isEn = reportLocale === "en";
   const header = isEn
     ? `WhisperFlow Doctor v${report.version} (${report.generated_at})\nSummary: ${report.pass_count} pass, ${report.warn_count} warn, ${report.fail_count} fail`
     : `WhisperFlow 本地自检报告 v${report.version} (${report.generated_at})\n汇总：${report.pass_count} 项通过，${report.warn_count} 项提醒，${report.fail_count} 项异常`;
@@ -491,10 +492,11 @@ export function IslandSettingsPanel({
                   const report = await runDoctor(false);
                   setDoctorReport(report);
                   onBanner(null);
-                } catch (error) {
+                } catch {
+                  setDoctorReport(null);
                   onBanner({
                     kind: "error",
-                    text: invokeErrorMessage(error, tx("diagnosticsFailed")),
+                    text: tx("diagnosticsFailed"),
                   });
                 } finally {
                   setDoctorRunning(false);
@@ -508,8 +510,15 @@ export function IslandSettingsPanel({
                 type="button"
                 className="inline-flex items-center gap-1 rounded-lg bg-white/10 px-2.5 py-1 text-[11px] font-medium text-white/85 hover:bg-white/16"
                 onClick={async () => {
-                  await copyToClipboard(formatDoctorClipboardReport(doctorReport, locale));
-                  setDoctorCopied(true);
+                  try {
+                    await copyToClipboard(formatDoctorClipboardReport(doctorReport));
+                    setDoctorCopied(true);
+                  } catch {
+                    onBanner({
+                      kind: "error",
+                      text: tx("actionFailed"),
+                    });
+                  }
                 }}
               >
                 <Copy className="size-3" />

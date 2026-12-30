@@ -6,8 +6,8 @@ use chrono::Utc;
 use cpal::traits::{DeviceTrait, HostTrait};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{AppSettings, Paths};
-use crate::engine::{self, is_english_locale, strip_windows_prefix};
+use crate::config::{AppSettings, HistoryItem, Paths};
+use crate::engine::{self, is_english_locale, strip_windows_prefix, EXTRA_MODEL_ROOTS};
 use crate::models::{self, GpuInfo, HubModelCard};
 
 const PROXY_KEYS: &[&str] = &[
@@ -129,36 +129,68 @@ pub fn normalize_locale(locale: &str) -> &'static str {
     }
 }
 
-/// Removes `user:pass@` or `token@` credentials and query/fragment strings from proxy URLs
-/// so terminal logs and copied diagnostic reports never leak secrets.
+/// Fail-closed proxy URL sanitizer: strips `user:pass@` / `token@` credentials (even when
+/// passwords contain `/`, `#`, or `?`), strips query/fragment strings, and redacts malformed
+/// host/port authorities so terminal logs and copied diagnostic reports never leak secrets.
 pub fn sanitize_proxy_value(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    let without_query = trimmed
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(trimmed)
-        .trim();
-    if let Some(scheme_pos) = without_query.find("://") {
-        let scheme = &without_query[..scheme_pos + 3];
-        let rest = &without_query[scheme_pos + 3..];
-        let (authority, path) = match rest.find('/') {
-            Some(slash) => (&rest[..slash], &rest[slash..]),
-            None => (rest, ""),
-        };
-        if let Some(at_pos) = authority.rfind('@') {
-            let host = &authority[at_pos + 1..];
-            return format!("{scheme}***@{host}{path}");
+    let (scheme, rest) = match trimmed.find("://") {
+        Some(pos) => (&trimmed[..pos + 3], &trimmed[pos + 3..]),
+        None => ("", trimmed),
+    };
+
+    // Scan for the LAST `@` before stripping `/`, `?`, or `#` so passwords containing those
+    // characters can never bypass redaction.
+    if let Some(at_pos) = rest.rfind('@') {
+        let after_at = &rest[at_pos + 1..];
+        let host_and_path = after_at
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        let host_part = host_and_path.split('/').next().unwrap_or("");
+        if host_part.is_empty() || !is_safe_host_port(host_part) {
+            return format!("{scheme}***");
         }
-        return format!("{scheme}{authority}{path}");
+        return format!("{scheme}***@{host_and_path}");
     }
-    if let Some(at_pos) = without_query.rfind('@') {
-        let host = &without_query[at_pos + 1..];
-        return format!("***@{host}");
+
+    let without_query = rest.split(['?', '#']).next().unwrap_or("").trim();
+    let (authority, path) = match without_query.find('/') {
+        Some(slash) => (&without_query[..slash], &without_query[slash..]),
+        None => (without_query, ""),
+    };
+    if authority.is_empty() || !is_safe_host_port(authority) {
+        return format!("{scheme}***");
     }
-    without_query.to_string()
+    format!("{scheme}{authority}{path}")
+}
+
+fn is_safe_host_port(authority: &str) -> bool {
+    if authority.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return false;
+        };
+        let host = &rest[..end];
+        if host.is_empty() {
+            return false;
+        }
+        let after = &rest[end + 1..];
+        return after.is_empty()
+            || after
+                .strip_prefix(':')
+                .is_some_and(|port| !port.is_empty() && port.parse::<u16>().is_ok());
+    }
+    match authority.split_once(':') {
+        Some((host, port)) => !host.is_empty() && !port.is_empty() && port.parse::<u16>().is_ok(),
+        None => !authority.is_empty(),
+    }
 }
 
 pub fn format_report_text(report: &DoctorReport) -> String {
@@ -248,7 +280,7 @@ pub async fn run_doctor_with_probes(
         .unwrap_or_else(|| models::offline_fallback_manifest().models);
     let extra_roots = probes
         .extra_model_roots
-        .unwrap_or_else(|| vec![PathBuf::from(r"D:\hf_cache\exported")]);
+        .unwrap_or_else(|| EXTRA_MODEL_ROOTS.iter().map(PathBuf::from).collect());
     let skip_sha256 = options.skip_sha256;
     let model_check = tokio::task::spawn_blocking(move || {
         check_model_integrity(
@@ -401,15 +433,36 @@ fn read_env(key: &str, env_override: Option<&BTreeMap<String, String>>) -> Optio
 fn no_proxy_covers_loopback(no_proxy: &str) -> bool {
     let mut has_ipv4 = false;
     let mut has_localhost = false;
-    for entry in no_proxy.split([',', ';']).map(|s| s.trim().to_ascii_lowercase()) {
-        if entry == "127.0.0.1" || entry == "*" {
+    for raw in no_proxy.split([',', ';']) {
+        let entry = raw.trim().to_ascii_lowercase();
+        if entry == "*" {
+            return true;
+        }
+        let host = strip_optional_port(&entry);
+        if matches!(host, "127.0.0.1" | "127.0.0.0/8" | "::1" | "[::1]") {
             has_ipv4 = true;
         }
-        if entry == "localhost" || entry == "*" {
+        if host == "localhost" {
             has_localhost = true;
         }
     }
     has_ipv4 && has_localhost
+}
+
+fn strip_optional_port(entry: &str) -> &str {
+    if let Some(rest) = entry.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return &entry[..=end + 1];
+        }
+    }
+    if entry.matches(':').count() == 1 {
+        if let Some((host, port)) = entry.split_once(':') {
+            if port.parse::<u16>().is_ok() {
+                return host;
+            }
+        }
+    }
+    entry
 }
 
 fn check_proxy_and_port(
@@ -636,14 +689,45 @@ fn verify_model_dir(
 
     if let Some(card) = match_manifest_card(dir, cards) {
         if skip_sha256 {
+            let missing: Vec<String> = card
+                .files
+                .iter()
+                .filter(|file| !dir.join(&file.name).is_file())
+                .map(|file| file.name.clone())
+                .collect();
+            if !missing.is_empty() {
+                let joined = missing.join(", ");
+                return DoctorCheck {
+                    id: "model_integrity".into(),
+                    status: DoctorStatus::Fail,
+                    title,
+                    summary: if en {
+                        format!("Missing required model files for {display}: {joined}")
+                    } else {
+                        format!("模型 {display} 缺少必需文件：{joined}")
+                    },
+                    hint: Some(if en {
+                        "Re-download this model pack in Voice settings to restore missing files."
+                            .into()
+                    } else {
+                        "模型文件不完整，请在「模型与语音」重新下载该模型".into()
+                    }),
+                };
+            }
             return DoctorCheck {
                 id: "model_integrity".into(),
                 status: DoctorStatus::Pass,
                 title,
                 summary: if en {
-                    format!("{display} present (SHA256 skipped in fast mode)")
+                    format!(
+                        "{display} present ({} files found; SHA256 skipped in fast mode)",
+                        card.files.len()
+                    )
                 } else {
-                    format!("模型 {display} 文件存在（快速模式已跳过 SHA256 校验）")
+                    format!(
+                        "模型 {display} 必需文件齐全（共 {} 个，快速模式已跳过 SHA256 校验）",
+                        card.files.len()
+                    )
                 },
                 hint: None,
             };
@@ -925,7 +1009,7 @@ fn check_storage(paths: &Paths, locale: &str) -> DoctorCheck {
     if settings_file.is_file() {
         let valid = fs::read_to_string(&settings_file)
             .ok()
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|raw| serde_json::from_str::<AppSettings>(&raw).ok())
             .is_some();
         if !valid {
             corrupt_files.push("settings.json");
@@ -935,7 +1019,7 @@ fn check_storage(paths: &Paths, locale: &str) -> DoctorCheck {
     if history_file.is_file() {
         let valid = fs::read_to_string(&history_file)
             .ok()
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|raw| serde_json::from_str::<Vec<HistoryItem>>(&raw).ok())
             .is_some();
         if !valid {
             corrupt_files.push("history.json");

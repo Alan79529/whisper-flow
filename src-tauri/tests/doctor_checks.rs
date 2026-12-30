@@ -82,9 +82,21 @@ fn test_manifest_card(id: &str, model_bytes: &[u8], cfg_bytes: &[u8]) -> HubMode
 }
 
 #[test]
-fn sanitize_proxy_value_redacts_credentials_and_query_params() {
+fn sanitize_proxy_value_redacts_credentials_and_malformed_urls_fail_closed() {
     assert_eq!(
         sanitize_proxy_value("http://alice:super-secret@127.0.0.1:7897"),
+        "http://***@127.0.0.1:7897"
+    );
+    assert_eq!(
+        sanitize_proxy_value("http://alice:p/ass@127.0.0.1:7897"),
+        "http://***@127.0.0.1:7897"
+    );
+    assert_eq!(
+        sanitize_proxy_value("http://alice:p#ss@127.0.0.1:7897"),
+        "http://***@127.0.0.1:7897"
+    );
+    assert_eq!(
+        sanitize_proxy_value("http://alice:p?ss@127.0.0.1:7897?token=secret#frag"),
         "http://***@127.0.0.1:7897"
     );
     assert_eq!(
@@ -95,10 +107,12 @@ fn sanitize_proxy_value_redacts_credentials_and_query_params() {
         sanitize_proxy_value("user:pass@10.0.0.1:3128"),
         "***@10.0.0.1:3128"
     );
+    assert_eq!(sanitize_proxy_value("http://alice:notaport/foo"), "http://***");
     assert_eq!(
         sanitize_proxy_value("http://127.0.0.1:7897"),
         "http://127.0.0.1:7897"
     );
+    assert_eq!(sanitize_proxy_value("http://[::1]:7897"), "http://[::1]:7897");
 }
 
 #[tokio::test]
@@ -267,7 +281,7 @@ async fn doctor_detects_corrupted_model_sha256_and_supports_skip_sha256() {
             skip_sha256: true,
             locale_override: None,
         },
-        base_probes,
+        base_probes.clone(),
     )
     .await;
     let fast_model = fast
@@ -278,6 +292,81 @@ async fn doctor_detects_corrupted_model_sha256_and_supports_skip_sha256() {
     assert_eq!(fast_model.status, DoctorStatus::Pass);
     assert_eq!(fast.fail_count, 0);
     assert_eq!(fast.exit_code(), 0);
+
+    // Even in --skip-sha256 fast mode, missing required manifest files must still fail.
+    fs::remove_file(model_dir.join("config.json")).unwrap();
+    let fast_missing = run_doctor_with_probes(
+        &settings,
+        &paths,
+        DoctorOptions {
+            skip_sha256: true,
+            locale_override: None,
+        },
+        base_probes,
+    )
+    .await;
+    let missing_check = fast_missing
+        .checks
+        .iter()
+        .find(|c| c.id == "model_integrity")
+        .unwrap();
+    assert_eq!(missing_check.status, DoctorStatus::Fail);
+    assert!(missing_check.summary.contains("config.json"));
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn doctor_flags_schema_invalid_settings_and_history_json() {
+    let root = scratch_dir("wf-doc-schema");
+    let paths = Paths::from_root(root.clone());
+    // Valid JSON syntax, but invalid AppSettings and Vec<HistoryItem> schemas.
+    fs::write(paths.settings_file(), r#"{"port":"18000"}"#).unwrap();
+    fs::write(paths.history_file(), r#"{"not":"an-array"}"#).unwrap();
+
+    let settings = AppSettings {
+        locale: "en".into(),
+        asr_mode: "managed".into(),
+        model_path: String::new(),
+        kora_server_url: "http://127.0.0.1:1".into(),
+        ..AppSettings::default()
+    };
+    let probes = DoctorProbes {
+        mic_override: Some(Ok(MicProbeInfo {
+            name: "Mic".into(),
+            sample_rate: 16_000,
+            channels: 1,
+        })),
+        gpu_override: Some(GpuInfo {
+            available: false,
+            name: None,
+            vram_mb: None,
+            recommended_model_id: "v5-turbo-fast".into(),
+        }),
+        env_override: Some(BTreeMap::from([
+            ("HTTP_PROXY".into(), "http://127.0.0.1:7897".into()),
+            ("NO_PROXY".into(), "127.0.0.0/8,localhost:18000".into()),
+        ])),
+        manifest_override: Some(vec![]),
+        extra_model_roots: Some(vec![]),
+    };
+
+    let report = run_doctor_with_probes(&settings, &paths, DoctorOptions::default(), probes).await;
+    let storage = report
+        .checks
+        .iter()
+        .find(|c| c.id == "storage_health")
+        .unwrap();
+    assert_eq!(storage.status, DoctorStatus::Warn);
+    assert!(storage.summary.contains("settings.json"));
+    assert!(storage.summary.contains("history.json"));
+
+    let proxy = report
+        .checks
+        .iter()
+        .find(|c| c.id == "proxy_port")
+        .unwrap();
+    assert_eq!(proxy.status, DoctorStatus::Pass);
 
     let _ = fs::remove_dir_all(root);
 }
@@ -362,4 +451,30 @@ fn doctor_cli_binary_outputs_valid_json_schema_and_sanitizes_proxy() {
     );
 
     let _ = fs::remove_dir_all(temp_app);
+}
+
+#[test]
+fn doctor_cli_binary_handles_help_and_invalid_arguments() {
+    let bin = env!("CARGO_BIN_EXE_whisper-flow-doctor");
+
+    let help = Command::new(bin)
+        .arg("--help")
+        .output()
+        .expect("help should run");
+    assert_eq!(help.status.code(), Some(0));
+    let help_out = String::from_utf8(help.stdout).unwrap();
+    assert!(help_out.contains("whisper-flow-doctor"));
+    assert!(help_out.contains("--skip-sha256"));
+
+    let bad_flag = Command::new(bin)
+        .arg("--unknown-flag")
+        .output()
+        .expect("unknown flag should run");
+    assert_eq!(bad_flag.status.code(), Some(2));
+
+    let bad_locale = Command::new(bin)
+        .args(["--locale", "fr-FR"])
+        .output()
+        .expect("bad locale should run");
+    assert_eq!(bad_locale.status.code(), Some(2));
 }

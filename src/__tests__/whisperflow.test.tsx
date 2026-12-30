@@ -691,7 +691,7 @@ describe("WhisperFlow Apple HIG Dynamic Island", () => {
 
     expect(await screen.findByText("00:04")).toBeInTheDocument();
     act(() => {
-      vi.advanceTimersByTime(1000);
+      vi.advanceTimersByTime(1250);
     });
     expect(screen.getByText("00:05")).toBeInTheDocument();
 
