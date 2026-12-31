@@ -9,6 +9,8 @@
 *在 Windows 任意应用中按下全局快捷键，自然地说中文、英文或中英混说技术术语，WhisperFlow 在本机 GPU 毫秒级完成转写并精准粘贴到当前光标处 — 全程不弹笨重大窗口、不抢输入焦点、不向云端上传一帧音频。*
 
 [![CI](https://img.shields.io/github/actions/workflow/status/Alan79529/whisper-flow/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/Alan79529/whisper-flow/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Alan79529/whisper-flow?style=flat-square&label=Release&color=0a84ff)](https://github.com/Alan79529/whisper-flow/releases/latest)
+[![Scoop](https://img.shields.io/badge/Scoop-whisper--flow-38bdf8?style=flat-square)](https://github.com/Alan79529/whisper-flow/blob/main/bucket/whisper-flow.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-34c759?style=flat-square)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-%23!%5Bforbid(unsafe__code)%5D-1d1d1f?style=flat-square&logo=rust&logoColor=white)](src-tauri/src/lib.rs)
 [![Tauri 2](https://img.shields.io/badge/Tauri%202-React%2019-0a84ff?style=flat-square&logo=tauri&logoColor=white)](src-tauri/tauri.conf.json)
@@ -17,7 +19,7 @@
 [![Privacy](https://img.shields.io/badge/%E4%BA%91%E7%AB%AF%20API%20Key-%E9%9B%B6%E9%9C%80%E6%B1%82-10b981?style=flat-square)](#系统架构)
 [![Kora](https://img.shields.io/badge/Kora%20%E7%94%9F%E6%80%81-%E5%85%B1%E4%BA%AB%20%3A18000%20%E6%98%BE%E5%AD%98-f59e0b?style=flat-square)](https://github.com/Alan79529/kora)
 
-[English](README.md) · **简体中文** · [官方模型库 (HF)](https://huggingface.co/xiaoli1234/whisper-cs-asr) · [系统架构](#系统架构) · [Kora 知识库生态](https://github.com/Alan79529/kora) · [Agent 语音技能](skills/whisper-flow/SKILL.md)
+[English](README.md) · **简体中文** · [下载 v0.2.0](https://github.com/Alan79529/whisper-flow/releases/tag/v0.2.0) · [官方模型库 (HF)](https://huggingface.co/xiaoli1234/whisper-cs-asr) · [系统架构](#系统架构) · [Kora 知识库生态](https://github.com/Alan79529/kora) · [Agent 语音技能](skills/whisper-flow/SKILL.md)
 
 </div>
 
@@ -115,7 +117,7 @@ WhisperFlow 将原生桌面交互与本地 GPU 推理清晰解耦为四层（`#!
 
 ## 30 秒极速上手
 
-1. **安装**：从 [GitHub Releases](https://github.com/Alan79529/whisper-flow/releases) 下载 `WhisperFlow_0.2.0_x64-setup.exe`（附带 `SHA256SUMS.txt` 校验）。发布 `v*` 标签后，`release.yml` 会自动把真实校验值同步到 `bucket/whisper-flow.json`，随后可通过 [Scoop](https://scoop.sh) 安装：
+1. **安装**：从 [GitHub Releases v0.2.0](https://github.com/Alan79529/whisper-flow/releases/tag/v0.2.0) 下载并运行 `WhisperFlow_0.2.0_x64-setup.exe`（`4.18 MiB`，附带 `SHA256SUMS.txt` 校验）。同一发行版还提供捆绑/独立诊断 CLI `whisper-flow-doctor.exe`（`4.02 MiB`，`whisper-flow-doctor --json --skip-sha256`）。`v0.2.0` 已发布，且 `bucket/whisper-flow.json` 已写入经校验的真实 SHA256，因此也可通过 [Scoop](https://scoop.sh) 安装：
    ```powershell
    scoop bucket add whisper-flow https://github.com/Alan79529/whisper-flow
    scoop install whisper-flow/whisper-flow
@@ -144,11 +146,11 @@ WhisperFlow 将原生桌面交互与本地 GPU 推理清晰解耦为四层（`#!
 
 | 门禁项目 | 实测结果 |
 | :--- | :--- |
-| Rust 单元与并发测试（`cargo test`） | **71 / 71 全部通过**（几何锚定、拖拽吸附、录音/声纹互斥、重贴守卫、声纹 HTTP、SHA256、音频 DSP） |
+| Rust 单元与并发测试（`cargo test`） | **`116 / 116` 全部通过**（`71` 单元测试 + `25` 零休眠 `state_machine_races` + `8` 录制回放 `http_contracts` + `7` `doctor_checks` + `5` `repo_contracts`，覆盖 Tauri 命令 1-to-1 对齐、`#![forbid(unsafe_code)]` 与 `docs/rules.md` 矩阵） |
 | Rust 静态安全检查（`clippy --all-targets -- -D warnings`） | **0 警告 · `#![forbid(unsafe_code)]`** |
-| 前端质量门禁（`tsc --noEmit` / `vitest` / `vite build`） | **19 / 19 全部通过**（4 态形变、拖拽阈值、启动竞态回归、107 条中英 i18n **0 冗余 key**） |
+| 前端质量门禁（`tsc --noEmit` / `vitest` / `vite build`） | **`20 / 20` 全部通过**（4 态形变、拖拽阈值、启动竞态回归、诊断面板 UI、中英 i18n **0 冗余 key**） |
 | Windows 150% 高分屏（`144 DPI`）焦点与 HWND 实测 | 静默 **`180×56`**（`WS_EX_NOACTIVATE=True`、`FOCUS_STOLEN=False`）→ 点击 **`404×468`**（`FOCUSED=True`）→ `Esc` **`180×56`**（`FOCUS_RETURNED=True`） |
-| Windows NSIS 安装包体积（`x64-setup.exe`） | **3.40 MiB**（单窗口零闪烁启动，托盘退出无残留 GPU 子进程） |
+| 发行产物与 CI 冒烟（`WhisperFlow_0.2.0_x64-setup.exe` / `whisper-flow-doctor.exe`） | **`4.18 MiB`** NSIS 安装包 + **`4.02 MiB`** 独立诊断 CLI，由 `scripts/smoke-release.ps1` 在 `windows-latest` 端到端验证（SHA256、静默安装/载荷、doctor JSON、3 秒实机启动、零残留进程、干净卸载） |
 
 ---
 
@@ -193,6 +195,8 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/smoke-release.ps1 -StageFr
 gh release download v0.2.0 -p SHA256SUMS.txt
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/update-scoop-manifest.ps1 -Version 0.2.0 -ChecksumsPath SHA256SUMS.txt
 ```
+
+`v0.2.0` 发行产物与 Scoop 同步会在推送 `v*` 标签时由 [`.github/workflows/release.yml`](.github/workflows/release.yml) 自动完成，因此第 7 步仅用于回退或本地核验。
 
 ### 本地持久化目录
 
