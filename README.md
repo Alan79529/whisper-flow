@@ -9,6 +9,8 @@
 *Press a global hotkey anywhere on Windows, speak naturally in Chinese, English, or code-switching technical speech, and watch WhisperFlow transcribe locally on your GPU and paste cleanly at your active cursor — without ever stealing window focus, opening a bulky window, or sending a single audio frame to the cloud.*
 
 [![CI](https://img.shields.io/github/actions/workflow/status/Alan79529/whisper-flow/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/Alan79529/whisper-flow/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Alan79529/whisper-flow?style=flat-square&label=Release&color=0a84ff)](https://github.com/Alan79529/whisper-flow/releases/latest)
+[![Scoop](https://img.shields.io/badge/Scoop-whisper--flow-38bdf8?style=flat-square)](#start-in-30-seconds)
 [![License: MIT](https://img.shields.io/badge/license-MIT-34c759?style=flat-square)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-%23!%5Bforbid(unsafe__code)%5D-1d1d1f?style=flat-square&logo=rust&logoColor=white)](src-tauri/src/lib.rs)
 [![Tauri 2](https://img.shields.io/badge/Tauri%202-React%2019-0a84ff?style=flat-square&logo=tauri&logoColor=white)](src-tauri/tauri.conf.json)
@@ -17,7 +19,7 @@
 [![Privacy](https://img.shields.io/badge/Cloud%20API%20Keys-Zero%20Required-10b981?style=flat-square)](#architecture)
 [![Kora](https://img.shields.io/badge/Kora%20Ecosystem-Shared%20%3A18000%20VRAM-f59e0b?style=flat-square)](https://github.com/Alan79529/kora)
 
-**English** · [简体中文](README_zh-CN.md) · [Official Model Hub (HF)](https://huggingface.co/xiaoli1234/whisper-cs-asr) · [Architecture](#architecture) · [Kora Ecosystem](https://github.com/Alan79529/kora) · [Agent Voice Skill](skills/whisper-flow/SKILL.md)
+**English** · [简体中文](README_zh-CN.md) · [Download v0.2.0](https://github.com/Alan79529/whisper-flow/releases/tag/v0.2.0) · [Official Model Hub (HF)](https://huggingface.co/xiaoli1234/whisper-cs-asr) · [Architecture](#architecture) · [Kora Ecosystem](https://github.com/Alan79529/kora) · [Agent Voice Skill](skills/whisper-flow/SKILL.md)
 
 </div>
 
@@ -118,7 +120,7 @@ WhisperFlow probes your local GPU VRAM automatically and supports **three zero-l
 
 ## Start in 30 Seconds
 
-1. **Install**: Download and run `WhisperFlow_0.2.0_x64-setup.exe` from [GitHub Releases](https://github.com/Alan79529/whisper-flow/releases) (verified via `SHA256SUMS.txt`). After a `v*` tag release is published, `release.yml` automatically syncs real checksums into `bucket/whisper-flow.json`, so you can also install via [Scoop](https://scoop.sh):
+1. **Install**: Download and run `WhisperFlow_0.2.0_x64-setup.exe` (`4.18 MiB`) from [GitHub Releases v0.2.0](https://github.com/Alan79529/whisper-flow/releases/tag/v0.2.0) (verified via `SHA256SUMS.txt`). The same release also ships the bundled/standalone `whisper-flow-doctor.exe` (`4.02 MiB`) diagnostics CLI (`whisper-flow-doctor --json --skip-sha256`). `v0.2.0` is published and `bucket/whisper-flow.json` already contains verified real SHA256 hashes, so you can also install via [Scoop](https://scoop.sh):
    ```powershell
    scoop bucket add whisper-flow https://github.com/Alan79529/whisper-flow
    scoop install whisper-flow/whisper-flow
@@ -147,11 +149,11 @@ Verified on compiled Windows x64 release binaries (`#![forbid(unsafe_code)]` Rus
 
 | Gate | Measured Result |
 | :--- | :--- |
-| Rust unit &amp; concurrency test suite (`cargo test`) | **71 / 71 PASS** (geometry, dock snap, enrollment/recording mutex, repaste guards, speaker HTTP, SHA256, audio DSP) |
+| Rust unit &amp; concurrency test suite (`cargo test`) | **`116 / 116 PASS`** (`71` unit + `25` zero-sleep `state_machine_races` + `8` recorded `http_contracts` + `7` `doctor_checks` + `5` `repo_contracts` covering 1-to-1 Tauri command parity, `#![forbid(unsafe_code)]`, and `docs/rules.md` matrix) |
 | Rust lint &amp; memory safety (`clippy --all-targets -- -D warnings`) | **0 warnings · `#![forbid(unsafe_code)]`** |
-| Frontend suite (`tsc --noEmit`, `vitest run`, `vite build`) | **19 / 19 PASS** (all 4 states, drag threshold, startup race ratchet, **0 unused i18n keys** across 107 zh-CN/en keys) |
+| Frontend suite (`tsc --noEmit`, `vitest run`, `vite build`) | **`20 / 20 PASS`** (4 states, drag threshold, startup race ratchet, doctor diagnostics UI, **0 unused i18n keys**) |
 | Live Windows 150% DPI (`144 DPI`) focus &amp; HWND audit | Idle **`180×56`** (`WS_EX_NOACTIVATE=True`, `FOCUS_STOLEN=False`) → Click **`404×468`** (`FOCUSED=True`) → `Esc` **`180×56`** (`FOCUS_RETURNED=True`) |
-| Compiled Windows NSIS Installer (`x64-setup.exe`) | **3.40 MiB** (clean single-window boot, zero orphan GPU child processes on tray exit) |
+| Release artifacts &amp; CI smoke (`WhisperFlow_0.2.0_x64-setup.exe` / `whisper-flow-doctor.exe`) | **`4.18 MiB`** NSIS installer + **`4.02 MiB`** standalone doctor CLI, verified end-to-end by `scripts/smoke-release.ps1` on `windows-latest` (SHA256, silent install/payload, doctor JSON, 3s live launch, zero orphans, clean uninstall) |
 
 ---
 
@@ -196,6 +198,8 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/smoke-release.ps1 -StageFr
 gh release download v0.2.0 -p SHA256SUMS.txt
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/update-scoop-manifest.ps1 -Version 0.2.0 -ChecksumsPath SHA256SUMS.txt
 ```
+
+`v0.2.0` release assets and Scoop sync are automated on `v*` tag push via [`.github/workflows/release.yml`](.github/workflows/release.yml), so manual step 7 is only for fallback or local verification.
 
 ### Local Storage Paths
 
